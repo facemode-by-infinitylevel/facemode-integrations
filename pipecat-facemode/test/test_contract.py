@@ -309,6 +309,77 @@ class ServiceContractTests(unittest.IsolatedAsyncioTestCase):
         # 60s of injected time is below the 240s budget: every poll ran.
         self.assertGreaterEqual(len(client.get_calls), 4)
 
+    async def test_create_session_retries_429_then_succeeds(self):
+        client = _RecordingClient(
+            posts=[
+                _Response("{}", status=429),
+                _Response("{}", status=429),
+                _Response(_ready_payload(), status=201),
+            ]
+        )
+        service = FaceModeVideoService(
+            api_key="api-key", room=self.room, http_session=client
+        )
+        clock = {"now": 100.0}
+
+        class _Loop:
+            def time(self):
+                return clock["now"]
+
+        async def advance(delay=0.0, *_args):
+            clock["now"] += delay
+
+        with patch(
+            "pipecat_facemode.service.asyncio.get_running_loop",
+            return_value=_Loop(),
+        ), patch("pipecat_facemode.service.asyncio.sleep", new=advance):
+            session = await service._create_session("room-123")
+
+        self.assertEqual(len(client.post_calls), 3)
+        self.assertTrue(session.ingestion.ready)
+        # Backoff grows between retries: 2.0s then 3.0s.
+        self.assertAlmostEqual(clock["now"] - 100.0, 5.0)
+
+    async def test_create_session_429_exhausts_retry_budget(self):
+        client = _RecordingClient(posts=[_Response("{}", status=429)] * 16)
+        service = FaceModeVideoService(
+            api_key="api-key", room=self.room, http_session=client
+        )
+        clock = {"now": 500.0}
+
+        class _Loop:
+            def time(self):
+                return clock["now"]
+
+        async def advance(delay=0.0, *_args):
+            clock["now"] += delay
+
+        with patch(
+            "pipecat_facemode.service.asyncio.get_running_loop",
+            return_value=_Loop(),
+        ), patch("pipecat_facemode.service.asyncio.sleep", new=advance):
+            with self.assertRaisesRegex(FaceModeAPIError, "HTTP 429"):
+                await service._create_session("room-123")
+
+        # Retried inside the 30s budget instead of failing on the first 429.
+        self.assertGreater(len(client.post_calls), 3)
+
+    async def test_create_session_non_429_error_does_not_retry(self):
+        client = _RecordingClient(
+            posts=[
+                _Response("{}", status=500),
+                _Response(_ready_payload(), status=201),
+            ]
+        )
+        service = FaceModeVideoService(
+            api_key="api-key", room=self.room, http_session=client
+        )
+
+        with self.assertRaisesRegex(FaceModeAPIError, "HTTP 500"):
+            await service._create_session("room-123")
+
+        self.assertEqual(len(client.post_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

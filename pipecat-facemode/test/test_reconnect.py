@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 from pipecat.frames.frames import EndFrame
 from pipecat.processors.frame_processor import FrameDirection
 
+import pipecat_facemode.service as service_module
 from pipecat_facemode.exceptions import (
     FaceModeNotReadyError,
     FaceModeProtocolError,
@@ -624,6 +625,128 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(service._protocol_started)
         self.assertFalse(service._stopping)
         push_frame.assert_awaited_once_with(frame, FrameDirection.DOWNSTREAM)
+
+    async def test_send_binary_slices_payload_to_protocol_chunk(self):
+        ws = _FakeWebSocket()
+        service = self._started_service(_RecordingClient(), ws)
+        max_bytes = service_module._max_binary_chunk_bytes(24_000, 1)
+        payload = b"\xaa" * (max_bytes * 2 + 123)
+
+        await service._send_binary(payload)
+
+        self.assertEqual(
+            [len(chunk) for chunk in ws.sent_binary],
+            [max_bytes, max_bytes, 123],
+        )
+        self.assertEqual(b"".join(ws.sent_binary), payload)
+
+    async def test_tts_frame_drains_chunked_in_order(self):
+        ws = _FakeWebSocket()
+        service = self._started_service(_RecordingClient(), ws)
+        max_bytes = service_module._max_binary_chunk_bytes(24_000, 1)
+        # 0.4s of 24kHz mono PCM: one provider frame, two protocol chunks.
+        audio = b"\x01\x02" * max_bytes
+        frame = SimpleNamespace(
+            sample_rate=24_000,
+            num_channels=1,
+            audio=audio,
+            context_id="ctx-1",
+        )
+
+        await service._send_tts_frame(frame)
+        self.assertIsNotNone(service._audio_drain_task)
+        await service._flush_audio_drain()
+
+        self.assertEqual(
+            [len(chunk) for chunk in ws.sent_binary], [max_bytes, max_bytes]
+        )
+        self.assertEqual(b"".join(ws.sent_binary), audio)
+        types_sent = [json.loads(t)["type"] for t in ws.sent_text]
+        self.assertEqual(types_sent, ["start_utterance"])
+
+    async def test_drain_preserves_fifo_order_across_frames(self):
+        ws = _FakeWebSocket()
+        service = self._started_service(_RecordingClient(), ws)
+        audio_a = b"\x01" * 4800
+        audio_b = b"\x02" * 4800
+        for audio in (audio_a, audio_b):
+            await service._send_tts_frame(
+                SimpleNamespace(
+                    sample_rate=24_000,
+                    num_channels=1,
+                    audio=audio,
+                    context_id="ctx-1",
+                )
+            )
+
+        await service._flush_audio_drain()
+
+        self.assertEqual(b"".join(ws.sent_binary), audio_a + audio_b)
+
+    async def test_interrupt_purges_pending_drain_audio(self):
+        ws = _FakeWebSocket()
+        service = self._started_service(_RecordingClient(), ws)
+        # 1.2s burst: with realtime pacing most chunks are still pending when
+        # the interruption lands.
+        audio = b"\x03\x04" * (4800 * 6)
+        await service._send_tts_frame(
+            SimpleNamespace(
+                sample_rate=24_000,
+                num_channels=1,
+                audio=audio,
+                context_id="ctx-1",
+            )
+        )
+
+        service._interrupted = True
+        await service._cancel_utterance()
+        await _yield()
+
+        queue = service._audio_drain_queue
+        self.assertTrue(queue is None or queue.empty())
+        types_sent = [json.loads(t)["type"] for t in ws.sent_text]
+        self.assertIn("cancel_utterance", types_sent)
+        self.assertLess(len(b"".join(ws.sent_binary)), len(audio))
+
+    async def test_end_utterance_waits_for_queued_audio(self):
+        ws = _FakeWebSocket()
+        service = self._started_service(_RecordingClient(), ws)
+        audio = b"\x05\x06" * 4800  # 0.4s, two chunks
+        await service._send_tts_frame(
+            SimpleNamespace(
+                sample_rate=24_000,
+                num_channels=1,
+                audio=audio,
+                context_id="ctx-1",
+            )
+        )
+
+        await service._end_utterance()
+
+        self.assertEqual(b"".join(ws.sent_binary), audio)
+        types_sent = [json.loads(t)["type"] for t in ws.sent_text]
+        self.assertEqual(types_sent, ["start_utterance", "end_utterance"])
+
+    async def test_shutdown_cancels_audio_drain(self):
+        ws = _FakeWebSocket()
+        service = self._started_service(_RecordingClient(), ws)
+        audio = b"\x07\x08" * (4800 * 6)
+        await service._send_tts_frame(
+            SimpleNamespace(
+                sample_rate=24_000,
+                num_channels=1,
+                audio=audio,
+                context_id="ctx-1",
+            )
+        )
+        drain = service._audio_drain_task
+        self.assertIsNotNone(drain)
+
+        await service._shutdown(send_end_session=False)
+
+        self.assertTrue(drain.done())
+        self.assertIsNone(service._audio_drain_task)
+        self.service = None
 
     async def test_reconnect_rejects_mismatched_session(self):
         ws1 = _FakeWebSocket()

@@ -1,4 +1,4 @@
-"""Typed FaceMode session and LiveKit room models."""
+"""Typed FaceMode session and LiveKit/Daily room models."""
 
 from __future__ import annotations
 
@@ -54,24 +54,101 @@ class LiveKitRoom:
 
 
 @dataclass(frozen=True, slots=True)
+class DailyRoom:
+    """Credentials for a customer-owned Daily room.
+
+    The Daily room URL (``https://<domain>.daily.co/<room>``) identifies the
+    room; ``name`` optionally mirrors the Daily room name for the session
+    record. ``token`` is a Daily meeting token minted for the FaceMode worker
+    participant.
+    """
+
+    url: str
+    token: str = field(repr=False)
+    name: str = ""
+    type: Literal["daily"] = field(default="daily", kw_only=True)
+
+    def __post_init__(self) -> None:
+        if self.type != "daily":
+            raise ValueError("room.type must be 'daily'")
+        if not self.url:
+            raise ValueError("room.url is required")
+        if not str(self.url).lower().startswith("https://"):
+            raise ValueError("room.url must be an https:// URL for Daily rooms")
+        if not self.token:
+            raise ValueError("room.token is required")
+
+    def to_payload(self) -> dict[str, str]:
+        """Return the API representation without exposing credentials in reprs."""
+        payload = {"type": self.type, "url": self.url, "token": self.token}
+        if self.name:
+            payload["name"] = self.name
+        return payload
+
+    @classmethod
+    def from_value(cls, value: "DailyRoom | Mapping[str, Any]") -> "DailyRoom":
+        """Normalize a typed room or mapping supplied by an integration caller."""
+        if isinstance(value, cls):
+            return value
+        if not isinstance(value, Mapping):
+            raise ValueError("room must be an object")
+        room_type = value.get("type")
+        if room_type != "daily":
+            raise ValueError("room.type must be 'daily'")
+        url = value.get("url")
+        token = value.get("token")
+        name = value.get("name", "")
+        if not isinstance(url, str) or not url:
+            raise ValueError("room.url is required")
+        if not isinstance(token, str) or not token:
+            raise ValueError("room.token is required")
+        if not isinstance(name, str):
+            raise ValueError("room.name must be a string")
+        return cls(url=url, token=token, name=name)
+
+
+Room = LiveKitRoom | DailyRoom
+
+
+def parse_room(value: "Room | Mapping[str, Any]") -> "Room":
+    """Normalize a typed room or mapping into the matching room model."""
+    if isinstance(value, (LiveKitRoom, DailyRoom)):
+        return value
+    if not isinstance(value, Mapping):
+        raise ValueError("room must be an object")
+    room_type = value.get("type")
+    if room_type == "livekit":
+        return LiveKitRoom.from_value(value)
+    if room_type == "daily":
+        return DailyRoom.from_value(value)
+    raise ValueError("room.type must be 'livekit' or 'daily'")
+
+
+@dataclass(frozen=True, slots=True)
 class SessionRequest:
     """Request body used to create a FaceMode session."""
 
     avatar_id: str
-    room: LiveKitRoom
+    room: Room
     room_name: str = ""
     input_provider: str | None = None
 
     def to_payload(self) -> dict[str, Any]:
         """Return the room-object API wire representation."""
+        room_payload = self.room.to_payload()
         payload: dict[str, Any] = {
             "avatarId": self.avatar_id,
-            "room": self.room.to_payload(),
+            "room": room_payload,
         }
         if self.input_provider:
             payload["inputProvider"] = self.input_provider
         if self.room_name:
-            payload["livekit_room_id"] = self.room_name
+            if self.room.type == "livekit":
+                payload["livekit_room_id"] = self.room_name
+            else:
+                # Daily sessions take the room name inside the room object;
+                # livekit_room_id is a LiveKit-only wire field.
+                room_payload.setdefault("name", self.room_name)
         return payload
 
 
@@ -92,7 +169,7 @@ class SessionDetails:
 
     session_id: str
     room_name: str
-    room: LiveKitRoom
+    room: Room
     ingestion: IngestionDetails = field(repr=False)
     worker_status: str | None = None
     avatar_participant_identity: str | None = None
@@ -205,14 +282,14 @@ class SessionDetails:
 def _parse_room(
     root: Mapping[str, Any],
     session: Mapping[str, Any],
-    fallback: LiveKitRoom | None,
-) -> LiveKitRoom:
+    fallback: "Room | None",
+) -> "Room":
     room_value = root.get("room") or session.get("room")
     if isinstance(room_value, Mapping):
-        return LiveKitRoom.from_value(room_value)
+        return parse_room(room_value)
     if fallback is not None:
         return fallback
-    raise ValueError("FaceMode session response is missing a LiveKit room")
+    raise ValueError("FaceMode session response is missing a room")
 
 
 def _parse_headers(value: Any) -> Mapping[str, str]:

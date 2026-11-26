@@ -2,7 +2,7 @@
 
 [FaceMode](https://facemode.io) avatar output for Pipecat pipelines. The integration taps
 `TTSAudioRawFrame`, sends canonical 16-bit PCM to FaceMode, and converts the
-avatar's LiveKit audio and video tracks back into Pipecat output frames.
+avatar's LiveKit or Daily room audio and video back into Pipecat output frames.
 
 The package is intentionally a small `FrameProcessor`. It does not replace a
 Pipecat transport. Place it after a TTS service and before the output transport:
@@ -21,19 +21,26 @@ source TTS audio and the avatar's returned audio from being played twice. Set
 pip install pipecat-facemode
 ```
 
+For Daily rooms, also install the Daily extra:
+
+```bash
+pip install "pipecat-facemode[daily]"
+```
+
 From this directory:
 
 ```bash
 pip install .
 ```
 
-The package supports Pipecat 1.7 through the current 1.x line, LiveKit RTC 1.x, aiohttp 3.x, websockets 14 through 16, and NumPy 2.x. Requires Python 3.13 or later.
+The package supports Pipecat 1.7 through the current 1.x line, LiveKit RTC 1.x, daily-python 0.31 or later (optional), aiohttp 3.x, websockets 14 through 16, and NumPy 2.x. Requires Python 3.13 or later.
 
 ## Basic usage
 
 `room.token` is the server-side worker token sent to FaceMode. The separate
-`livekit_subscriber_token` is used by this Pipecat process to subscribe to the
-room. Use separate participant identities and tokens in production.
+`subscriber_token` (`livekit_subscriber_token` remains as a LiveKit-only alias)
+is used by this Pipecat process to subscribe to the room. Use separate
+participant identities and tokens in production.
 
 ```python
 import os
@@ -79,12 +86,39 @@ transport's audio and video outputs because the FaceMode worker already publishe
 both avatar tracks directly into that LiveKit room. It also uses distinct tokens
 for the FaceMode worker, Pipecat subscriber, Pipecat transport, and viewer.
 
+## Daily rooms
+
+Daily rooms work the same way through `room.type: "daily"`. The service joins
+the room with a receive-only `daily-python` `CallClient`, matches the FaceMode
+worker participant by its Daily `userName` (`avatar_participant_identity`,
+default `facemode-avatar`), and forwards the worker's camera and microphone
+renderer frames into the pipeline.
+
+```python
+facemode = FaceModeVideoService(
+    api_key=os.environ["FACEMODE_API_KEY"],
+    avatar_id=os.environ.get("FACEMODE_AVATAR_ID", ""),
+    room={
+        "type": "daily",
+        "url": os.environ["DAILY_ROOM_URL"],      # https://<domain>.daily.co/<room>
+        "token": os.environ["DAILY_WORKER_TOKEN"], # meeting token for the worker
+    },
+    subscriber_token=os.environ["DAILY_SUBSCRIBER_TOKEN"],
+    avatar_participant_identity="facemode-avatar",
+)
+```
+
+See [`examples/daily_pipeline.py`](examples/daily_pipeline.py) for a complete
+pipeline using Pipecat's `DailyTransport`. Daily support requires
+`pip install "pipecat-facemode[daily]"`; without it, configuring a Daily room
+raises `FaceModeConfigurationError` with install instructions.
+
 ## FaceMode session and WebSocket protocol
 
 On `StartFrame`, the service:
 
-1. Connects to the supplied LiveKit room with `livekit-rtc` and enables automatic
-   track subscription.
+1. Connects to the supplied room (`livekit.rtc` for LiveKit rooms, a
+   receive-only `daily-python` `CallClient` for Daily rooms).
 2. Calls `POST {api_url}/sessions` with the room object (and `inputProvider`
    when `input_provider` is configured). The request never sends
    `waitForIngestion`; current backends reject it as an unknown field:
@@ -110,7 +144,7 @@ On `StartFrame`, the service:
 6. Starts application keepalives only after negotiation succeeds, preserving the protocol requirement that `start` is the first application message.
 
 Call `await service.wait_for_avatar()` when an application needs to wait for
-FaceMode's `audio_ready` event or the first LiveKit video frame before announcing
+FaceMode's `audio_ready` event or the first room video frame before announcing
 that avatar media is available.
 
 The canonical protocol messages are used as follows:
@@ -215,13 +249,67 @@ subscriber_token = (
 The sample token code is for a backend only. The LiveKit API secret must never be
 sent to a client.
 
+## Daily meeting tokens
+
+Keep all Daily and FaceMode credentials on the server. Never put them in
+browser code or log messages.
+
+Daily meeting tokens are minted through the Daily REST API
+(`POST /meeting-tokens`). The token in `room.token` must identify the FaceMode
+worker participant:
+
+- `properties.room_name` set to the Daily room name in `room.url`;
+- `properties.user_name` set to the value the plugin filters on
+  (`avatar_participant_identity`, default `facemode-avatar`); and
+- publish permissions for camera and microphone so the worker can publish
+  avatar media (for example `permissions.canSend: ["video", "audio"]`, or an
+  owner token).
+
+The separate `subscriber_token` used by `FaceModeVideoService` must identify
+the Pipecat subscriber with a different `user_name` (for example
+`pipecat-facemode-subscriber`) for the same `room_name`. Reusing the worker
+meeting token also works, but the subscriber then shares the avatar's
+`user_name`, which is not recommended.
+
+```python
+import requests
+
+worker_token = requests.post(
+    "https://api.daily.co/v1/meeting-tokens",
+    headers={"Authorization": f"Bearer {DAILY_API_KEY}"},
+    json={
+        "properties": {
+            "room_name": room_name,
+            "user_name": "facemode-avatar",
+            "is_owner": True,
+        }
+    },
+).json()["token"]
+
+subscriber_token = requests.post(
+    "https://api.daily.co/v1/meeting-tokens",
+    headers={"Authorization": f"Bearer {DAILY_API_KEY}"},
+    json={
+        "properties": {
+            "room_name": room_name,
+            "user_name": "pipecat-facemode-subscriber",
+        }
+    },
+).json()["token"]
+```
+
+The sample token code is for a backend only. The Daily API key must never be
+sent to a client.
+
 ## Video frame compatibility
 
 Pipecat 1.7 uses `OutputImageRawFrame` for output video. The package also checks
 for `OutputVideoRawFrame` and falls back to `ImageRawFrame`, so importing the
 package remains safe across Pipecat releases that use different output video
 class names. LiveKit video is requested as RGB24 when the SDK exposes that
-format, then copied into a NumPy-backed RGB or RGBA image frame.
+format; Daily video is requested as RGB (with an RGBA fallback) through
+`set_video_renderer`. Both are copied into NumPy-backed RGB or RGBA image
+frames.
 
 ## Lifecycle and failure behavior
 
@@ -233,11 +321,15 @@ format, then copied into a NumPy-backed RGB or RGBA image frame.
   `protocol_timeout` (default 15 seconds).
 - WebSocket receive, keepalive, audio, and video tasks are cancelled and awaited during `EndFrame`, `cleanup`, or a failed startup. Graceful shutdown sends `end_session` and waits up to three seconds for canonical `ended` before closing the socket.
 - `ended` is a WebSocket protocol acknowledgement, not proof that backend worker cleanup, provider cancellation, or billing finalization is complete. Callers that need backend cleanup confirmation poll the public session endpoint until it becomes terminal.
-- LiveKit tracks published before the connection are discovered after startup;
-  later `track_subscribed` events are handled automatically.
+- Room media published before the connection is discovered after startup
+  (LiveKit `track_subscribed` and the initial room scan; Daily `participants()`
+  scan plus `on_participant_joined` events). Media that appears later is
+  handled automatically.
 - `avatar_participant_identity` defaults to `facemode-avatar` to avoid forwarding
-  other remote participants. Set it to the identity in the worker room token when
-  that token uses a different identity. The local subscriber track is always
+  other remote participants. For LiveKit it matches the participant identity;
+  for Daily it matches the participant `userName` from the worker meeting
+  token. Set it to the identity or user name in the worker room token when
+  that token uses a different value. The local subscriber media is always
   ignored.
 
 ## License

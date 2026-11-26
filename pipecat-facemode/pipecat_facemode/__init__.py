@@ -7,11 +7,20 @@ from .exceptions import (
     FaceModeNotReadyError,
     FaceModeProtocolError,
 )
-from .models import IngestionDetails, LiveKitRoom, SessionDetails, SessionRequest
+from .models import (
+    DailyRoom,
+    IngestionDetails,
+    LiveKitRoom,
+    Room,
+    SessionDetails,
+    SessionRequest,
+    parse_room,
+)
 from .service import FaceModeProcessor, FaceModeService, FaceModeVideoService
 from .version import __version__
 
 __all__ = [
+    "DailyRoom",
     "FaceModeAPIError",
     "FaceModeConfigurationError",
     "FaceModeError",
@@ -22,7 +31,9 @@ __all__ = [
     "FaceModeVideoService",
     "IngestionDetails",
     "LiveKitRoom",
+    "Room",
     "SessionDetails",
     "SessionRequest",
     "__version__",
+    "parse_room",
 ]

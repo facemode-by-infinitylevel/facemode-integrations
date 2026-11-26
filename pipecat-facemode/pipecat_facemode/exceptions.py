@@ -18,4 +18,4 @@ class FaceModeProtocolError(FaceModeError):
 
 
 class FaceModeNotReadyError(FaceModeError):
-    """Raised when the LiveKit avatar media stream is not ready."""
+    """Raised when the avatar room media stream is not ready."""

@@ -1,4 +1,4 @@
-"""Pipecat FrameProcessor for FaceMode LiveKit avatar sessions."""
+"""Pipecat FrameProcessor for FaceMode LiveKit and Daily avatar sessions."""
 
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ except ImportError:  # Pipecat 1.7 has no separate stop event
     StopInterruptionFrame = None  # type: ignore[assignment,misc]
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
+from .daily_client import DailyRoomClient
 from .exceptions import (
     FaceModeAPIError,
     FaceModeConfigurationError,
@@ -43,7 +44,14 @@ from .exceptions import (
     FaceModeNotReadyError,
     FaceModeProtocolError,
 )
-from .models import LiveKitRoom, SessionDetails, SessionRequest
+from .models import (
+    DailyRoom,
+    LiveKitRoom,
+    Room,
+    SessionDetails,
+    SessionRequest,
+    parse_room,
+)
 
 try:
     from pipecat.frames.frames import OutputImageRawFrame
@@ -76,6 +84,12 @@ _ROOM_DISCONNECT_TIMEOUT_SECONDS = 3.0
 _RECONNECT_MAX_ATTEMPTS = 2
 _RECONNECT_INITIAL_BACKOFF_SECONDS = 0.5
 _RECONNECT_MAX_BACKOFF_SECONDS = 2.0
+_MAX_BINARY_CHUNK_SECONDS = 0.1
+_AUDIO_DRAIN_FLUSH_TIMEOUT_SECONDS = 10.0
+_SESSION_CREATE_RETRY_BUDGET_SECONDS = 30.0
+_SESSION_CREATE_INITIAL_RETRY_SECONDS = 2.0
+_SESSION_CREATE_MAX_RETRY_SECONDS = 8.0
+_AUDIO_DRAIN_STOP = object()
 _PREFERRED_SAMPLE_RATES = frozenset(
     {8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000}
 )
@@ -95,30 +109,32 @@ _SUPPORTED_INPUT_PROVIDERS = frozenset(
 
 
 class FaceModeVideoService(FrameProcessor):
-    """Bridge Pipecat TTS audio to a FaceMode avatar and LiveKit output.
+    """Bridge Pipecat TTS audio to a FaceMode avatar room output.
 
     The processor creates a FaceMode session when the pipeline receives its
     ``StartFrame``. TTS PCM is sent through FaceMode's canonical WebSocket, while
-    the avatar's LiveKit audio and video tracks are converted back into Pipecat
-    output frames. TTS frames are consumed by default so a pipeline does not send
-    the source TTS audio and the avatar audio twice.
+    the avatar's room audio and video tracks (LiveKit or Daily, depending on
+    ``room.type``) are converted back into Pipecat output frames. TTS frames are
+    consumed by default so a pipeline does not send the source TTS audio and the
+    avatar audio twice.
 
     ``room.token`` is the server-side worker token sent to FaceMode. A separate
-    ``livekit_subscriber_token`` can be supplied for this processor's LiveKit
-    connection. If it is omitted, the worker room token is also used for
-    subscribing. Supplying separate tokens is recommended because LiveKit
-    participant identities should not be reused by the avatar worker and the
-    Pipecat process.
+    ``subscriber_token`` can be supplied for this processor's room connection.
+    If it is omitted, the worker room token is also used for subscribing.
+    Supplying separate tokens is recommended because room participant
+    identities should not be reused by the avatar worker and the Pipecat
+    process. ``livekit_subscriber_token`` remains as a LiveKit-only alias.
     """
 
     def __init__(
         self,
         *,
         api_key: str,
-        room: LiveKitRoom | Mapping[str, Any],
+        room: Room | Mapping[str, Any],
         avatar_id: str = "",
         api_url: str = "https://api.facemode.io/api",
         room_name: str | None = None,
+        subscriber_token: str | None = None,
         livekit_subscriber_token: str | None = None,
         avatar_participant_identity: str | None = None,
         input_provider: str | None = None,
@@ -136,12 +152,18 @@ class FaceModeVideoService(FrameProcessor):
             api_key: FaceMode REST API key.
             room: Customer room object with ``type``, ``url``, and server-side
                 ``token`` fields. The token is sent to FaceMode for the worker.
+                ``type`` is ``livekit`` or ``daily``.
             avatar_id: Optional FaceMode avatar identifier.
             api_url: FaceMode API root. Defaults to the hosted API.
-            room_name: LiveKit room name. If omitted, it is read from the connected room.
-            livekit_subscriber_token: Optional token for this process to subscribe.
-            avatar_participant_identity: Optional identity filter for avatar tracks;
-                defaults to ``facemode-avatar`` when omitted.
+            room_name: Room name for the session record. For LiveKit it is
+                required when the room itself cannot provide one. For Daily it
+                is optional and folds into the room object's ``name`` field.
+            subscriber_token: Optional token for this process to subscribe to
+                the room (LiveKit token or Daily meeting token).
+            livekit_subscriber_token: Legacy alias of ``subscriber_token``.
+            avatar_participant_identity: Optional identity filter for avatar
+                media; defaults to ``facemode-avatar`` when omitted. For Daily
+                rooms it matches the participant ``userName``.
             input_provider: Optional speech input provider for the session. One of
                 ``deepgram``, ``gemini``, ``gnani``, ``elevenlabs``, ``openai``,
                 ``cartesia``, ``sarvam``, or ``custom``. The backend persists the
@@ -159,7 +181,7 @@ class FaceModeVideoService(FrameProcessor):
         if not api_key:
             raise FaceModeConfigurationError("api_key is required")
         try:
-            room_config = LiveKitRoom.from_value(room)
+            room_config = parse_room(room)
         except ValueError as error:
             raise FaceModeConfigurationError(str(error)) from error
         if not api_url:
@@ -186,7 +208,10 @@ class FaceModeVideoService(FrameProcessor):
         self.avatar_id = avatar_id
         self.api_url = api_url.rstrip("/")
         self.room_config = room_config
-        self.livekit_subscriber_token = livekit_subscriber_token or room_config.token
+        self.subscriber_token = (
+            subscriber_token or livekit_subscriber_token or room_config.token
+        )
+        self.livekit_subscriber_token = self.subscriber_token
         self.room_name = room_name
         self.avatar_participant_identity = avatar_participant_identity
         self.input_provider = input_provider
@@ -198,6 +223,7 @@ class FaceModeVideoService(FrameProcessor):
 
         self.session: SessionDetails | None = None
         self.room: rtc.Room | None = None
+        self._daily_client: DailyRoomClient | None = None
         self.websocket: Any = None
 
         self._lifecycle_lock = asyncio.Lock()
@@ -219,6 +245,9 @@ class FaceModeVideoService(FrameProcessor):
         self._utterance_context_id: str | None = None
         self._utterance_generation = 0
         self._interrupted = False
+        self._audio_drain_queue: asyncio.Queue[Any] | None = None
+        self._audio_drain_task: asyncio.Task[Any] | None = None
+        self._audio_send_due = 0.0
         self._started = False
         self._stopping = False
         self._accept_tracks = False
@@ -237,12 +266,12 @@ class FaceModeVideoService(FrameProcessor):
 
     @property
     def is_started(self) -> bool:
-        """Return whether the FaceMode and LiveKit resources are active."""
+        """Return whether the FaceMode session resources are active."""
         return self._started and not self._stopping
 
     @property
     def avatar_ready(self) -> bool:
-        """Return whether FaceMode or LiveKit has reported avatar media readiness."""
+        """Return whether FaceMode or the room transport reported avatar media."""
         return self._avatar_ready_event.is_set()
 
     async def wait_for_avatar(self, timeout: float | None = 30.0) -> None:
@@ -351,25 +380,34 @@ class FaceModeVideoService(FrameProcessor):
             self._avatar_ready_event = asyncio.Event()
             self._transport_ready_event = asyncio.Event()
             self._sequence = 0
+            self._audio_send_due = 0.0
+            self._audio_drain_queue = None
+            self._audio_drain_task = None
             self._audio_sample_rate = _optional_int(
                 getattr(frame, "audio_out_sample_rate", None)
             )
             self._audio_channels = None
 
             try:
-                await self._connect_livekit()
+                await self._connect_room()
                 current_room_name = (
                     self.room_name
                     or self.room_config.name
                     or (self.room.name if self.room else "")
                 )
-                if not current_room_name:
+                if isinstance(self.room_config, LiveKitRoom) and not current_room_name:
                     raise FaceModeConfigurationError(
                         "room_name is required when LiveKit does not provide a room name"
                     )
                 self.session = await self._create_session(current_room_name)
                 self.session = await self._wait_for_ingestion(self.session)
                 self._session_log_marker = _sanitize_session_marker(self.session.session_id)
+                if self._daily_client is not None:
+                    self._daily_client.set_expected_identity(
+                        self.avatar_participant_identity
+                        or self.session.avatar_participant_identity
+                        or "facemode-avatar"
+                    )
                 await self._open_protocol_socket()
                 self._started = True
                 logger.info("FaceMode Pipecat session started session=%s", self._session_log_marker)
@@ -378,6 +416,13 @@ class FaceModeVideoService(FrameProcessor):
                 # body directly; re-entering _shutdown would deadlock on it.
                 await self._shutdown_locked(send_end_session=False)
                 raise
+
+    async def _connect_room(self) -> None:
+        """Connect to the configured room transport for avatar subscription."""
+        if isinstance(self.room_config, DailyRoom):
+            await self._connect_daily()
+        else:
+            await self._connect_livekit()
 
     async def _connect_livekit(self) -> None:
         room = rtc.Room()
@@ -405,7 +450,27 @@ class FaceModeVideoService(FrameProcessor):
                 f"Unable to connect to the LiveKit room: {_safe_error(error, self.livekit_subscriber_token)}"
             ) from error
 
+    async def _connect_daily(self) -> None:
+        client = DailyRoomClient(
+            url=self.room_config.url,
+            token=self.subscriber_token,
+            expected_user_name=self.avatar_participant_identity
+            or "facemode-avatar",
+        )
+        try:
+            await client.join()
+        except FaceModeError:
+            raise
+        except Exception as error:
+            raise FaceModeNotReadyError(
+                f"Unable to connect to the Daily room: {_safe_error(error, self.subscriber_token)}"
+            ) from error
+        self._daily_client = client
+
     def _subscribe_to_existing_tracks(self) -> None:
+        if self._daily_client is not None:
+            self._start_daily_consumers()
+            return
         room = self.room
         if room is None:
             return
@@ -429,21 +494,49 @@ class FaceModeVideoService(FrameProcessor):
         }
 
         async def post(client: aiohttp.ClientSession) -> SessionDetails:
-            try:
-                async with client.post(
-                    f"{self.api_url}/sessions", json=payload, headers=headers
-                ) as response:
-                    body = await response.text()
-                    if response.status >= 400:
-                        raise FaceModeAPIError(
-                            f"FaceMode session creation failed (HTTP {response.status})"
-                        )
-            except FaceModeAPIError:
-                raise
-            except Exception as error:
+            # 429 means the account's concurrent-session slot is still draining
+            # from a previous session; retry on a bounded budget instead of
+            # failing the pipeline instantly.
+            retry_delay = _SESSION_CREATE_INITIAL_RETRY_SECONDS
+            retry_deadline = (
+                asyncio.get_running_loop().time() + _SESSION_CREATE_RETRY_BUDGET_SECONDS
+            )
+            while True:
+                try:
+                    async with client.post(
+                        f"{self.api_url}/sessions", json=payload, headers=headers
+                    ) as response:
+                        body = await response.text()
+                        status = response.status
+                except FaceModeAPIError:
+                    raise
+                except Exception as error:
+                    raise FaceModeAPIError(
+                        f"FaceMode session request failed: {_safe_error(error, self.api_key, self.room_config.token)}"
+                    ) from error
+                if status == 429:
+                    remaining = retry_deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        break
+                    delay = min(retry_delay, remaining)
+                    retry_delay = min(
+                        retry_delay * 1.5, _SESSION_CREATE_MAX_RETRY_SECONDS
+                    )
+                    logger.warning(
+                        "FaceMode session creation hit HTTP 429; retrying in %.1fs",
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                if status >= 400:
+                    raise FaceModeAPIError(
+                        f"FaceMode session creation failed (HTTP {status})"
+                    )
+                break
+            if status >= 400:
                 raise FaceModeAPIError(
-                    f"FaceMode session request failed: {_safe_error(error, self.api_key, self.room_config.token)}"
-                ) from error
+                    f"FaceMode session creation failed (HTTP {status})"
+                )
 
             try:
                 response_payload = json.loads(body)
@@ -826,8 +919,11 @@ class FaceModeVideoService(FrameProcessor):
             return
         if len(audio) % (2 * channels):
             raise FaceModeProtocolError("TTS PCM payload is not channel aligned")
-        await self._send_binary(audio)
-        self._arm_utterance_end_timer()
+        self._ensure_audio_drain()
+        drain_queue = self._audio_drain_queue
+        if drain_queue is None:
+            raise FaceModeProtocolError("FaceMode audio drain is not running")
+        drain_queue.put_nowait(audio)
 
     async def _ensure_protocol_started(self, sample_rate: int, channels: int) -> None:
         if self._protocol_error is not None:
@@ -914,12 +1010,93 @@ class FaceModeVideoService(FrameProcessor):
             websocket = self.websocket
             if websocket is None:
                 raise FaceModeProtocolError("FaceMode WebSocket is not connected")
+            max_bytes = _max_binary_chunk_bytes(
+                self._audio_sample_rate or 24_000, self._audio_channels or 1
+            )
             try:
-                await websocket.send(audio)
+                for offset in range(0, len(audio), max_bytes):
+                    await websocket.send(audio[offset : offset + max_bytes])
             except Exception as error:
                 raise FaceModeProtocolError(
                     f"Unable to send audio to FaceMode: {_safe_error(error, self.session.ingestion.ws_token if self.session else None)}"
                 ) from error
+
+    def _ensure_audio_drain(self) -> None:
+        """Start the paced audio drain task; called lazily before enqueueing TTS."""
+        if self._audio_drain_task is not None and not self._audio_drain_task.done():
+            return
+        self._audio_drain_queue = asyncio.Queue()
+        self._audio_drain_task = asyncio.create_task(
+            self._audio_drain_loop(), name="facemode-audio-drain"
+        )
+
+    async def _audio_drain_loop(self) -> None:
+        """Send queued TTS payloads sliced to the protocol chunk bound.
+
+        Burst-shaped TTS providers can hand a whole utterance to the service in
+        one TTSAudioRawFrame. The FaceMode worker rejects single audio messages
+        longer than ~500ms and bounds queued inbound audio, so chunks are paced
+        near realtime here instead of bursting the wire. The frame task only
+        enqueues, which keeps interruption handling responsive mid-burst.
+        """
+        loop = asyncio.get_running_loop()
+        try:
+            while True:
+                audio = await self._audio_drain_queue.get()
+                if audio is _AUDIO_DRAIN_STOP:
+                    return
+                try:
+                    sample_rate = self._audio_sample_rate or 24_000
+                    channels = self._audio_channels or 1
+                    bytes_per_second = sample_rate * 2 * channels
+                    max_bytes = _max_binary_chunk_bytes(sample_rate, channels)
+                    offset = 0
+                    while offset < len(audio):
+                        if self._interrupted or self._stopping:
+                            break
+                        chunk = audio[offset : offset + max_bytes]
+                        offset += len(chunk)
+                        now = loop.time()
+                        due = self._audio_send_due
+                        if due < now:
+                            due = now
+                        elif due - now > 0:
+                            await asyncio.sleep(due - now)
+                            if self._interrupted or self._stopping:
+                                break
+                        await self._send_binary(chunk)
+                        self._audio_send_due = due + len(chunk) / bytes_per_second
+                finally:
+                    self._audio_drain_queue.task_done()
+                if not (self._interrupted or self._stopping):
+                    self._arm_utterance_end_timer()
+        finally:
+            self._purge_audio_drain()
+
+    def _purge_audio_drain(self) -> None:
+        """Drop queued TTS audio on interruption/cancel/shutdown."""
+        self._audio_send_due = 0.0
+        queue = self._audio_drain_queue
+        if queue is None:
+            return
+        while True:
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            queue.task_done()
+
+    async def _flush_audio_drain(self, timeout: float | None = None) -> None:
+        """Wait for queued audio to reach the wire before a boundary marker."""
+        queue = self._audio_drain_queue
+        task = self._audio_drain_task
+        if queue is None or queue.empty() or task is None or task.done():
+            return
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                queue.join(),
+                timeout=timeout or _AUDIO_DRAIN_FLUSH_TIMEOUT_SECONDS,
+            )
 
     async def _send_json(self, message: dict[str, Any], *, assume_lock: bool = False) -> None:
         if assume_lock:
@@ -1067,6 +1244,9 @@ class FaceModeVideoService(FrameProcessor):
         self._utterance_active = False
         self._utterance_context_id = None
         if self._protocol_started and self.websocket is not None and not self._stopping:
+            # Flush queued audio first so the end marker cannot overtake the
+            # tail of a paced burst and split it into an implicit utterance.
+            await self._flush_audio_drain()
             await self._send_control("end_utterance")
 
     async def _cancel_utterance(self) -> None:
@@ -1074,6 +1254,7 @@ class FaceModeVideoService(FrameProcessor):
         was_active = self._utterance_active
         self._utterance_active = False
         self._utterance_context_id = None
+        self._purge_audio_drain()
         if was_active and self._protocol_started and self.websocket is not None:
             await self._send_control("cancel_utterance")
 
@@ -1216,6 +1397,64 @@ class FaceModeVideoService(FrameProcessor):
             if self._track_streams.get(key) is stream:
                 self._track_streams.pop(key, None)
 
+    def _start_daily_consumers(self) -> None:
+        """Start the tasks that drain the Daily client's frame queues."""
+        for key in ("daily-video", "daily-audio"):
+            self._cancel_track_task(key)
+            self._track_kinds[key] = key
+        self._track_tasks["daily-video"] = asyncio.create_task(
+            self._consume_daily_video(), name="facemode-daily-video"
+        )
+        self._track_tasks["daily-audio"] = asyncio.create_task(
+            self._consume_daily_audio(), name="facemode-daily-audio"
+        )
+
+    async def _consume_daily_video(self) -> None:
+        client = self._daily_client
+        if client is None:
+            return
+        try:
+            while not self._stopping:
+                frame = await client.next_video_frame()
+                if frame is None:
+                    break
+                output = _video_frame_to_pipecat(frame)
+                if output is not None:
+                    self._avatar_ready_event.set()
+                    await self.push_frame(output, FrameDirection.DOWNSTREAM)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if not self._stopping:
+                logger.warning(
+                    "FaceMode Daily video receiver stopped: %s",
+                    _safe_error(error),
+                )
+
+    async def _consume_daily_audio(self) -> None:
+        client = self._daily_client
+        if client is None:
+            return
+        try:
+            while not self._stopping:
+                chunk = await client.next_audio_chunk()
+                if chunk is None:
+                    break
+                output = OutputAudioRawFrame(
+                    audio=chunk.audio,
+                    sample_rate=chunk.sample_rate or 48_000,
+                    num_channels=chunk.num_channels or 1,
+                )
+                await self.push_frame(output, FrameDirection.DOWNSTREAM)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            if not self._stopping:
+                logger.warning(
+                    "FaceMode Daily audio receiver stopped: %s",
+                    _safe_error(error),
+                )
+
     def _cancel_track_task(self, key: str) -> None:
         task = self._track_tasks.pop(key, None)
         self._track_kinds.pop(key, None)
@@ -1249,13 +1488,20 @@ class FaceModeVideoService(FrameProcessor):
 
     async def _shutdown_locked(self, *, send_end_session: bool) -> None:
         """Tear down session resources; caller must hold ``_lifecycle_lock``."""
-        if self._stopping and not self._started and self.websocket is None and self.room is None:
+        if (
+            self._stopping
+            and not self._started
+            and self.websocket is None
+            and self.room is None
+            and self._daily_client is None
+        ):
             return
         self._stopping = True
         self._transport_terminal = True
         self._transport_ready_event.set()
         self._accept_tracks = False
         self._cancel_utterance_timer()
+        self._purge_audio_drain()
         logger.info("FaceMode shutdown: signaling end session")
 
         websocket = self.websocket
@@ -1287,10 +1533,12 @@ class FaceModeVideoService(FrameProcessor):
         tasks = [
             self._keepalive_task,
             self._receiver_task,
+            self._audio_drain_task,
             *self._track_tasks.values(),
         ]
         self._keepalive_task = None
         self._receiver_task = None
+        self._audio_drain_task = None
         self._track_tasks.clear()
         self._track_kinds.clear()
         pending = [
@@ -1331,8 +1579,15 @@ class FaceModeVideoService(FrameProcessor):
 
         room = self.room
         self.room = None
+        daily_client = self._daily_client
+        self._daily_client = None
         logger.info("FaceMode shutdown: disconnecting room")
         await _disconnect_room(room)
+        if daily_client is not None:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(
+                    daily_client.leave(), timeout=_ROOM_DISCONNECT_TIMEOUT_SECONDS
+                )
 
         if abandoned:
             # Room disconnect and stream closes usually unblock tasks that were
@@ -1490,6 +1745,11 @@ async def _close_async_resource(resource: Any) -> None:
 
 def _frame_types(*candidates: Any) -> tuple[type, ...]:
     return tuple(candidate for candidate in candidates if isinstance(candidate, type))
+
+
+def _max_binary_chunk_bytes(sample_rate: int, channels: int) -> int:
+    """Bytes per protocol-bound audio message for the negotiated format."""
+    return max(1, int(sample_rate * 2 * channels * _MAX_BINARY_CHUNK_SECONDS))
 
 
 def _optional_int(value: Any) -> int | None:

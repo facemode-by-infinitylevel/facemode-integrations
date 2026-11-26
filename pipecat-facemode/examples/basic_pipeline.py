@@ -63,7 +63,9 @@ async def main() -> None:
     tts = CartesiaTTSService(
         api_key=required("CARTESIA_API_KEY"),
         settings=CartesiaTTSService.Settings(
-            voice="71a7ad14-091c-4e8e-a314-022ece01c121",
+            voice=os.environ.get(
+                "CARTESIA_VOICE_ID", "cbaf8084-f009-4838-a096-07ee2e6612b1"
+            ),
         ),
     )
 

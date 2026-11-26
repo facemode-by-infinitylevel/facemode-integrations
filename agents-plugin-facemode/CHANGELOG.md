@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-26
+
+### Changed
+
+- Version bump only - no functional changes since 0.2.1. Released in lockstep with `pipecat-facemode` 0.3.0 (shared protocol family), which adds Daily room support. LiveKit room integrations are unaffected.
+
+### Security
+
+- `npm audit fix` applied: `zod` resolved to 4.6.7, fixing the high-severity memory-exhaustion advisory (GHSA-mrhx-c7xc-m3w5).
+- Known remaining findings: 4 moderate advisories in the transitive `@livekit/agents` -> `@livekit/throws-transformer` -> `glob`/`minimatch` chain (GHSA-3g3m-2fjr-6pw4, GHSA-g3hv-75wg-m249). No fixed upstream release exists: `@livekit/throws-transformer` 0.1.8 caps `glob` at `^13` and every `glob` 9.0.0-14.0.1 release is affected, including the latest `@livekit/agents` 1.11.0 chain. The vulnerable code is only reached through the throws-transformer build-time CLI with attacker-controlled glob patterns, not runtime session or media handling. `npm audit fix --force` is rejected because it downgrades `@livekit/agents` to 1.2.0 (breaking).
+
 ## [0.2.1] - 2026-10-13
 
 ### Changed
