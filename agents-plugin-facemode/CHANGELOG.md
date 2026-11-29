@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Interruptions now send `cancel_utterance` in end-then-cancel wire order even when the framework flushes before clearing the buffer, so the server discards queued audio instead of the avatar talking over the user.
 - Interrupted playback is now settled exactly once across cancel, reconnect, session end, and stop paths.
 - After a successful reconnect, utterance state is re-declared on the fresh socket so subsequent audio stays inside the server utterance lifecycle.
+- Known audit status: `npm audit` reports 4 moderate-severity findings in `glob`/`minimatch`, transitive dependencies of the `@livekit/agents` development dependency. They are not part of the plugin runtime path, and the only automated fix requires a breaking major upgrade of `@livekit/agents`, so they are documented rather than fixed in this patch release.
 
 ## [0.3.0] - 2026-11-26
 

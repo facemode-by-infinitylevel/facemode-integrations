@@ -37,7 +37,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test test/models.test.js test/avatar.test.js",
+    "test": "npm run build && node --test test/models.test.js test/avatar.test.js test/playback.test.js",
     "prepare": "npm run build"
   },
   "dependencies": {
