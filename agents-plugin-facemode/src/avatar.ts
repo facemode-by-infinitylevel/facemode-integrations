@@ -70,7 +70,10 @@ function deferred(): ProtocolStarted {
 
 class FaceModeAudioOutput extends voice.AudioOutput {
   private readonly owner: AvatarSession;
-  private utteranceStarted = false;
+  utteranceStarted = false;
+  private segmentDuration = 0;
+  private segmentStartedAt: number | null = null;
+  private endPromise: Promise<void> | null = null;
 
   constructor(owner: AvatarSession) {
     super(undefined, undefined, { pause: false });
@@ -83,8 +86,11 @@ class FaceModeAudioOutput extends voice.AudioOutput {
       await this.owner.ensureProtocolStarted(frame.sampleRate, frame.channels);
       await this.owner.sendControl('start_utterance', this.owner.nextSequence());
       this.utteranceStarted = true;
+      this.segmentDuration = 0;
+      this.segmentStartedAt = Date.now();
       this.onPlaybackStarted(Date.now());
     }
+    this.segmentDuration += frameDurationSeconds(frame);
     await this.owner.sendAudioFrame(frame);
   }
 
@@ -92,15 +98,49 @@ class FaceModeAudioOutput extends voice.AudioOutput {
     super.flush();
     if (!this.utteranceStarted) return;
     this.utteranceStarted = false;
-    void this.owner.sendControl('end_utterance', this.owner.nextSequence());
-    this.onPlaybackFinished({ playbackPosition: 0, interrupted: false });
+    const sequence = this.owner.nextSequence();
+    this.owner.registerPendingPlayback(sequence, this.segmentDuration);
+    // Playback is reported only when the server confirms the drain through
+    // utterance_ended: audio is forwarded faster than realtime, so the speech
+    // handle must stay interruptible while the server-side queue plays out.
+    this.endPromise = this.owner.sendEndUtterance(sequence).then((sent) => {
+      if (!sent) this.owner.dropPendingPlayback(sequence);
+    }).catch(() => {
+      this.owner.dropPendingPlayback(sequence);
+    });
   }
 
   override clearBuffer(): void {
-    if (!this.utteranceStarted) return;
+    // The framework flushes before clearing, so an interrupted utterance
+    // usually already sent end_utterance. The server-side queue is still
+    // draining at that point and must be told to discard it; the cancel is
+    // chained after the end send so the wire order stays end-then-cancel.
+    const streaming = this.utteranceStarted;
+    const hasUnconfirmedEnd = this.owner.hasPendingPlayback();
+    const position = this.interruptedPosition();
+    const endPromise = this.endPromise;
     this.utteranceStarted = false;
-    void this.owner.sendControl('cancel_utterance', this.owner.nextSequence());
-    this.onPlaybackFinished({ playbackPosition: 0, interrupted: true });
+    this.endPromise = null;
+    if (!streaming && !hasUnconfirmedEnd) return;
+    const sequence = this.owner.nextSequence();
+    void (async () => {
+      if (endPromise) await endPromise.catch(() => undefined);
+      // A server-side cancel wipes every queued speech/end marker, so each
+      // unconfirmed end settles here as interrupted; its own utterance_ended
+      // can never arrive. The cancel control frame itself is not a captured
+      // segment and gets no ledger entry - its confirmation is ignored.
+      this.owner.settleUnconfirmedPlayback();
+      if (streaming) {
+        this.onPlaybackFinished({ playbackPosition: position, interrupted: true });
+      }
+      await this.owner.sendCancelUtterance(sequence);
+    })().catch(() => undefined);
+  }
+
+  private interruptedPosition(): number {
+    if (this.segmentStartedAt === null) return 0;
+    const elapsed = (Date.now() - this.segmentStartedAt) / 1000;
+    return Math.max(0, Math.min(this.segmentDuration, elapsed));
   }
 }
 
@@ -130,6 +170,8 @@ export class AvatarSession extends voice.AvatarSession {
   private sessionTerminated = false;
   private reconnectPromise: Promise<void> | null = null;
   private reconnectAttempt: ReconnectAttempt | null = null;
+  private pendingPlayback = new Map<number, { position: number }>();
+  private playbackOutput: FaceModeAudioOutput | null = null;
 
   constructor(options: {
     apiKey: string;
@@ -200,7 +242,8 @@ export class AvatarSession extends voice.AvatarSession {
         throw new FaceModeProtocolError('LiveKit AgentSession does not expose an output');
       }
       this.outputSlot = output;
-      output.audio = new FaceModeAudioOutput(this);
+      this.playbackOutput = new FaceModeAudioOutput(this);
+      output.audio = this.playbackOutput;
       this.avatarVideoPromise = new Promise<void>((resolve) => {
         this.avatarVideoResolve = resolve;
       });
@@ -235,6 +278,7 @@ export class AvatarSession extends voice.AvatarSession {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    this.settleUnconfirmedPlayback();
     this.stopApplicationKeepalive();
     const socket = this.websocket;
     const ended = this.sessionEnded?.promise;
@@ -327,6 +371,54 @@ export class AvatarSession extends voice.AvatarSession {
     await this.deliverPayload(buffer);
   }
 
+  async sendEndUtterance(seq: number): Promise<boolean> {
+    if (!this.protocolStartedAck) return false;
+    await this.sendControl('end_utterance', seq);
+    return true;
+  }
+
+  async sendCancelUtterance(seq: number): Promise<boolean> {
+    if (!this.protocolStartedAck) return false;
+    await this.sendControl('cancel_utterance', seq);
+    return true;
+  }
+
+  registerPendingPlayback(sequence: number, position: number): void {
+    this.pendingPlayback.set(sequence, { position });
+  }
+
+  hasPendingPlayback(): boolean {
+    return this.pendingPlayback.size > 0;
+  }
+
+  private reportPlaybackFinished(entry: { position: number }, interrupted: boolean): void {
+    this.playbackOutput?.onPlaybackFinished({ playbackPosition: entry.position, interrupted });
+  }
+
+  dropPendingPlayback(sequence: number): void {
+    const entry = this.pendingPlayback.get(sequence);
+    if (!entry) return;
+    this.pendingPlayback.delete(sequence);
+    this.reportPlaybackFinished(entry, true);
+  }
+
+  settleUnconfirmedPlayback(): void {
+    const entries = [...this.pendingPlayback.values()];
+    this.pendingPlayback.clear();
+    for (const entry of entries) {
+      this.reportPlaybackFinished(entry, true);
+    }
+  }
+
+  private resolvePendingPlayback(message: Record<string, unknown>): void {
+    const sequence = typeof message.seq === 'number' ? message.seq : null;
+    if (sequence === null) return;
+    const entry = this.pendingPlayback.get(sequence);
+    if (!entry) return;
+    this.pendingPlayback.delete(sequence);
+    this.reportPlaybackFinished(entry, false);
+  }
+
   async sendControl(type: string, seq: number): Promise<void> {
     await this.deliverPayload(JSON.stringify({ type, seq }));
   }
@@ -340,6 +432,7 @@ export class AvatarSession extends voice.AvatarSession {
     if (this.stopped || this.sessionTerminated || !this.session || !this.inputFormat) {
       return Promise.resolve();
     }
+    this.settleUnconfirmedPlayback();
     const promise = (async () => {
       try {
         await this.performReconnect();
@@ -416,6 +509,12 @@ export class AvatarSession extends voice.AvatarSession {
       if (this.reconnectAttempt === attemptState) this.reconnectAttempt = null;
       if (outcome === 'started' && socket.readyState === WebSocket.OPEN && this.websocket === socket) {
         this.startApplicationKeepalive();
+        if (this.playbackOutput) {
+          // The fresh socket has no utterance state. Clearing the flag makes
+          // the next captured frame re-declare start_utterance through the
+          // normal path, keeping the wire order correct.
+          this.playbackOutput.utteranceStarted = false;
+        }
         log().info({ session: this.sessionLogMarker }, 'FaceMode WebSocket reconnected');
         return;
       }
@@ -691,8 +790,10 @@ export class AvatarSession extends voice.AvatarSession {
   }
 
   private setProtocolError(error: Error): void {
+    const isNew = !this.protocolError;
     const terminal = this.protocolError ?? error;
     this.protocolError = terminal;
+    if (isNew) this.settleUnconfirmedPlayback();
     const started = this.protocolStarted;
     if (started) {
       started.promise.catch(() => undefined);
@@ -747,6 +848,8 @@ export class AvatarSession extends voice.AvatarSession {
     this.inputFormat = null;
     this.sessionLogMarker = null;
     this.sessionTerminated = false;
+    this.pendingPlayback.clear();
+    this.playbackOutput = null;
   }
 
   private handleMessage(socket: WebSocket, raw: string): void {
@@ -776,9 +879,12 @@ export class AvatarSession extends voice.AvatarSession {
       if (message.fatal || !this.protocolStartedAck) this.setProtocolError(error);
     } else if (message.type === 'session_ending') {
       this.setProtocolError(new FaceModeProtocolError(`FaceMode session is ending: ${String(message.reason ?? 'unknown')}`));
+    } else if (message.type === 'utterance_ended') {
+      this.resolvePendingPlayback(message);
     } else if (message.type === 'ended') {
       this.sessionTerminated = true;
       this.sessionEnded?.resolve();
+      this.settleUnconfirmedPlayback();
     } else if (message.type === 'audio_ready') {
       this.avatarVideoResolve?.();
     }
@@ -806,6 +912,12 @@ export class AvatarSession extends voice.AvatarSession {
       return publications.some((publication: any) => publication.track && publication.track.kind === 'video');
     });
   }
+}
+
+function frameDurationSeconds(frame: AudioFrame): number {
+  const channels = Math.max(frame.channels, 1);
+  const rate = Math.max(frame.sampleRate, 1);
+  return frame.data.byteLength / (2 * channels * rate);
 }
 
 function validateInputFormat(sampleRate: number, channels: number): InputFormat {

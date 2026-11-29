@@ -341,6 +341,17 @@ class FaceModeVideoService(FrameProcessor):
                 await self.push_frame(frame, direction)
             return
 
+        # A new synthesis turn proves the pipeline has moved past the
+        # interruption, so stale-frame dropping must end here. Neither
+        # StartInterruptionFrame nor StopInterruptionFrame exists in any
+        # supported pipecat version, which makes these the only reliable
+        # reset signals. Use class-name checks so this package remains
+        # importable with versions that do not expose every frame type.
+        if frame.__class__.__name__ in {"TTSStartedFrame", "BotStartedSpeakingFrame"}:
+            self._interrupted = False
+            await self.push_frame(frame, direction)
+            return
+
         # Pipecat 1.7 emits TTSStoppedFrame after an utterance. Use a class-name
         # check so this package remains importable with versions that do not expose
         # that frame, while the required frames above stay explicit and typed.
@@ -1090,7 +1101,7 @@ class FaceModeVideoService(FrameProcessor):
         """Wait for queued audio to reach the wire before a boundary marker."""
         queue = self._audio_drain_queue
         task = self._audio_drain_task
-        if queue is None or queue.empty() or task is None or task.done():
+        if queue is None or task is None or task.done():
             return
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(
@@ -1247,15 +1258,20 @@ class FaceModeVideoService(FrameProcessor):
             # Flush queued audio first so the end marker cannot overtake the
             # tail of a paced burst and split it into an implicit utterance.
             await self._flush_audio_drain()
+            if self._interrupted or self._stopping:
+                return
             await self._send_control("end_utterance")
 
     async def _cancel_utterance(self) -> None:
         self._cancel_utterance_timer()
-        was_active = self._utterance_active
         self._utterance_active = False
         self._utterance_context_id = None
         self._purge_audio_drain()
-        if was_active and self._protocol_started and self.websocket is not None:
+        # The server-side cancel wipes all queued speech unconditionally, so it
+        # is sent even when the client-side utterance already ended: playback of
+        # the server-side drain may still be in flight, and a redundant cancel
+        # on an idle server queue is harmless.
+        if self._protocol_started and self.websocket is not None:
             await self._send_control("cancel_utterance")
 
     def _arm_utterance_end_timer(self) -> None:

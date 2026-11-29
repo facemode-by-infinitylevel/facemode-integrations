@@ -33,7 +33,7 @@ From this directory:
 pip install .
 ```
 
-The package supports Pipecat 1.7 through the current 1.x line, LiveKit RTC 1.x, daily-python 0.31 or later (optional), aiohttp 3.x, websockets 14 through 16, and NumPy 2.x. Requires Python 3.13 or later.
+The package requires Python 3.13 or later and supports `pipecat-ai>=1.7,<2`, `livekit>=1.1,<2`, `daily-python>=0.31,<1` (optional), `aiohttp>=3.10,<4`, `websockets>=14,<17`, and `numpy>=2,<3`.
 
 ## Basic usage
 
@@ -154,7 +154,7 @@ The canonical protocol messages are used as follows:
 - `TTSAudioRawFrame.audio` is sent as binary little-endian signed 16-bit PCM,
   with no JSON or base64 wrapper.
 - `end_utterance` follows a TTS stop frame or a short idle period.
-- `cancel_utterance` is sent for `StartInterruptionFrame`.
+- `cancel_utterance` is sent for Pipecat interruption frames.
 - `ping` is sent periodically while the session is alive.
 - `end_session` is sent during graceful `EndFrame` or pipeline cleanup.
 

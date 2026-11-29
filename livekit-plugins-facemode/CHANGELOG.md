@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-11-29
+
+### Fixed
+
+- Playback completion is now reported to the framework when the server confirms the utterance drain (`utterance_ended`) instead of never being reported, so speech handles no longer hang in `wait_for_playout` and turn/interruption bookkeeping completes correctly.
+- Interruptions now send `cancel_utterance` even when the framework flushes before clearing the buffer (end-then-cancel wire order), so the server discards queued audio instead of the avatar talking over the user.
+- Fixed a reconnect retry loop that could busy-spin and freeze the asyncio event loop after a failed renegotiation attempt.
+- After a successful reconnect, utterance state is re-declared on the fresh socket so subsequent audio stays inside the server utterance lifecycle.
+
 ## [0.3.0] - 2026-11-26
 
 ### Changed

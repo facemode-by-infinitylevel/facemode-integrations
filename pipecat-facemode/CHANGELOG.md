@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-11-29
+
+### Fixed
+
+- Fixed a critical bug where the avatar stayed permanently muted for the rest
+  of the session after the first user interruption: the interruption flag was
+  never reset because Start/StopInterruptionFrame do not exist in supported
+  pipecat versions; interruption state now resets on the new-turn
+  TTSStartedFrame/BotStartedSpeakingFrame signals.
+- `cancel_utterance` is now sent on interruption even when the idle-timeout
+  utterance end is mid-flush or was already sent, so the server discards queued
+  audio instead of playing over the user.
+- Fixed races where a stale `end_utterance` could be sent after an interruption.
+- Fixed the idle utterance-end timer escaping cancellation.
+
 ## [0.3.0] - 2026-11-26
 
 ### Added

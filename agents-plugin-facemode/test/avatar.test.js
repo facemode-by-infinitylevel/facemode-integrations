@@ -96,6 +96,8 @@ function makeAvatar(overrides = {}) {
   avatar.sessionLogMarker = 'session-123';
   avatar.avatarVideoResolve = null;
   avatar.outputSlot = null;
+  avatar.pendingPlayback = new Map();
+  avatar.playbackOutput = null;
   avatar.inputProvider = undefined;
   Object.assign(avatar, overrides);
   return avatar;

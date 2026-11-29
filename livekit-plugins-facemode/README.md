@@ -14,7 +14,7 @@ From this repository:
 pip install .
 ```
 
-Requires Python 3.13 or later, LiveKit 1.x, and LiveKit Agents 1.7 or later.
+Requires Python 3.13 or later, `livekit>=1.1,<2`, and `livekit-agents>=1.7,<2`.
 
 ## Usage
 
