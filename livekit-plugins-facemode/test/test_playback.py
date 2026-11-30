@@ -208,6 +208,35 @@ class LiveKitPlaybackReportingTests(_RoomMixin, unittest.IsolatedAsyncioTestCase
         harness.utterance_ended(999)
         self.assertEqual(harness.finished, [])
 
+    async def test_failed_capture_settles_framework_segment(self):
+        harness = _PlaybackHarness(_running_avatar(self.room))
+        harness.avatar._websocket.closed = True
+
+        with self.assertRaises(RuntimeError):
+            await harness.output.capture_frame(harness.frame())
+
+        self.assertEqual(len(harness.finished), 1)
+        self.assertTrue(harness.finished[0].interrupted)
+        self.assertEqual(harness.output._pending_playback_count, 0)
+
+    async def test_fatal_error_reuses_one_session_cleanup_task(self):
+        avatar = _running_avatar(self.room)
+        deleted = []
+
+        async def fake_delete(session_id):
+            deleted.append(session_id)
+
+        avatar._delete_session = fake_delete
+        avatar._dispatch_message(
+            json.dumps({"type": "error", "code": "INTERNAL_ERROR", "message": "fatal", "fatal": True})
+        )
+
+        task = avatar._session_cleanup_task
+        self.assertIsNotNone(task)
+        self.assertIs(avatar._ensure_session_cleanup(), task)
+        await task
+        self.assertEqual(deleted, ["session-123"])
+
 
 class LiveKitReconnectRetryTests(_RoomMixin, unittest.IsolatedAsyncioTestCase):
     async def test_retry_rearms_protocol_response_event(self):

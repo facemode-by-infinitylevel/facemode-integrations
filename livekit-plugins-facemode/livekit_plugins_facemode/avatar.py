@@ -49,8 +49,11 @@ _INGESTION_INITIAL_RETRY_SECONDS = 0.25
 _INGESTION_MAX_RETRY_SECONDS = 2.0
 _WS_OPEN_TIMEOUT_SECONDS = 240.0
 _PROTOCOL_RESPONSE_TIMEOUT_SECONDS = 15.0
+_APPLICATION_KEEPALIVE_SECONDS = 15.0
+_APPLICATION_PONG_TIMEOUT_SECONDS = 2 * _APPLICATION_KEEPALIVE_SECONDS
 _RECONNECT_MAX_ATTEMPTS = 2
 _RECONNECT_BACKOFF_SECONDS = 0.5
+_SESSION_CLEANUP_WAIT_SECONDS = 3.0
 _PREFERRED_SAMPLE_RATES = frozenset(
     {8_000, 11_025, 12_000, 16_000, 22_050, 24_000, 32_000, 44_100, 48_000}
 )
@@ -82,15 +85,23 @@ class _FaceModeAudioOutput(AudioOutput):
     async def capture_frame(self, frame: rtc.AudioFrame) -> None:
         await self.owner._drain_control_tasks()
         await super().capture_frame(frame)
-        if not self._utterance_started:
-            await self.owner._ensure_protocol_started(frame.sample_rate, frame.num_channels)
-            await self.owner._send_start_utterance()
-            self._utterance_started = True
-            self._segment_duration = 0.0
-            self._segment_started_at = time.monotonic()
-            self.on_playback_started(created_at=time.time())
-        self._segment_duration += _frame_duration_seconds(frame)
-        await self.owner._send_tts_audio(frame)
+        try:
+            if not self._utterance_started:
+                await self.owner._ensure_protocol_started(frame.sample_rate, frame.num_channels)
+                await self.owner._send_start_utterance()
+                self._utterance_started = True
+                self._segment_duration = 0.0
+                self._segment_started_at = time.monotonic()
+                self.on_playback_started(created_at=time.time())
+            self._segment_duration += _frame_duration_seconds(frame)
+            await self.owner._send_tts_audio(frame)
+        except Exception:
+            playback_position = self._interrupted_position() if self._utterance_started else 0.0
+            self._utterance_started = False
+            self._end_task = None
+            super().flush()
+            self.on_playback_finished(playback_position=playback_position, interrupted=True)
+            raise
 
     def flush(self) -> None:
         super().flush()
@@ -98,7 +109,9 @@ class _FaceModeAudioOutput(AudioOutput):
             return
         sequence = self.owner._next_sequence()
         self.owner._register_pending_playback(
-            sequence, playback_position=self._segment_duration
+            sequence,
+            playback_position=self._segment_duration,
+            started_at=self._segment_started_at,
         )
         self._end_task = self.owner._schedule_control(
             self._end_utterance(sequence), "facemode-end-utterance"
@@ -106,6 +119,10 @@ class _FaceModeAudioOutput(AudioOutput):
         self._utterance_started = False
 
     def clear_buffer(self) -> None:
+        # Close the framework capture segment even when the caller interrupts
+        # without a separate flush. When a flush already happened this is a
+        # no-op because the utterance flag has already been cleared.
+        self.flush()
         # The framework flushes before clearing, so an interrupted utterance
         # usually already sent end_utterance. The server-side queue is still
         # draining at that point and must be told to discard it; the cancel is
@@ -123,6 +140,15 @@ class _FaceModeAudioOutput(AudioOutput):
         self._utterance_started = False
         self._end_task = None
 
+    def interrupt_open_segment(self) -> None:
+        super().flush()
+        if not self._utterance_started:
+            return
+        playback_position = self._interrupted_position()
+        self._utterance_started = False
+        self._end_task = None
+        self.on_playback_finished(playback_position=playback_position, interrupted=True)
+
     def _interrupted_position(self) -> float:
         if self._segment_started_at is None:
             return 0.0
@@ -130,12 +156,15 @@ class _FaceModeAudioOutput(AudioOutput):
         return max(0.0, min(self._segment_duration, elapsed))
 
     async def _end_utterance(self, sequence: int) -> None:
-        sent = await self.owner._send_end_utterance(sequence)
-        if not sent:
-            # The end never reached the server (e.g. the transport dropped into
-            # a reconnect first), so no confirmation can ever arrive; the
-            # segment is abandoned rather than completed.
-            self.owner._drop_pending_playback(sequence)
+        sent = False
+        try:
+            sent = await self.owner._send_end_utterance(sequence)
+        finally:
+            if not sent:
+                # The end never reached the server, so no confirmation can ever
+                # arrive; the segment is abandoned rather than completed. This
+                # must also run when a latched protocol error makes the send raise.
+                self.owner._drop_pending_playback(sequence)
 
     async def _cancel_utterance(
         self,
@@ -206,6 +235,9 @@ class AvatarSession(BaseAvatarSession):
         self._session_log_marker: str | None = None
         self._audio_output: _FaceModeAudioOutput | None = None
         self._pending_playback: dict[int, dict[str, Any]] = {}
+        self._pending_cancel_sequence: int | None = None
+        self._session_cleanup_task: asyncio.Task | None = None
+        self._last_pong_at: float | None = None
         self._sequence = 0
         self._started_once = False
         self._stopped = False
@@ -329,6 +361,8 @@ class AvatarSession(BaseAvatarSession):
         if self._stopped:
             return
         self._stopped = True
+        if self._audio_output is not None:
+            self._audio_output.interrupt_open_segment()
         self._fail_pending_playback()
         await self._cancel_task(self._keepalive_task)
         self._keepalive_task = None
@@ -338,6 +372,7 @@ class AvatarSession(BaseAvatarSession):
         with contextlib.suppress(Exception):
             await self._drain_control_tasks()
 
+        session = self.session
         websocket = self._websocket
         if websocket is not None:
             if self._protocol_started.is_set():
@@ -346,6 +381,18 @@ class AvatarSession(BaseAvatarSession):
                     await asyncio.wait_for(self._session_ended.wait(), timeout=3.0)
             with contextlib.suppress(Exception):
                 await websocket.close()
+
+        if session is not None and not self._session_ended.is_set():
+            # end_session is valid only after canonical start. Pre-start,
+            # half-negotiated, and broken-transport sessions still need HTTP
+            # lifecycle cleanup so worker shutdown and billing do not depend on
+            # a dead websocket.
+            cleanup_task = self._ensure_session_cleanup()
+            if cleanup_task is not None:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        asyncio.shield(cleanup_task), timeout=_SESSION_CLEANUP_WAIT_SECONDS
+                    )
 
         await self._cancel_task(self._receiver_task)
         self._receiver_task = None
@@ -362,6 +409,38 @@ class AvatarSession(BaseAvatarSession):
 
     async def aclose(self) -> None:
         await self.stop()
+
+    async def _delete_session(self, session_id: str) -> None:
+        try:
+            timeout = aiohttp.ClientTimeout(total=2.5)
+            headers = {"Authorization": f"Bearer {self.api_key}"}
+            async with aiohttp.ClientSession(timeout=timeout) as client:
+                async with client.delete(
+                    f"{self.api_url}/sessions/{session_id}", headers=headers
+                ) as response:
+                    if response.status not in {200, 202, 404}:
+                        logger.warning(
+                            "FaceMode session cleanup was not accepted session=%s status=%s",
+                            _sanitize_session_marker(session_id),
+                            response.status,
+                        )
+        except Exception as error:
+            logger.warning(
+                "FaceMode session cleanup request failed session=%s error_type=%s",
+                _sanitize_session_marker(session_id),
+                error.__class__.__name__,
+            )
+
+    def _ensure_session_cleanup(self) -> asyncio.Task | None:
+        session = self.session
+        if session is None or self._session_ended.is_set():
+            return None
+        if self._session_cleanup_task is None:
+            self._session_cleanup_task = asyncio.create_task(
+                self._delete_session(session.session_id),
+                name="facemode-session-cleanup",
+            )
+        return self._session_cleanup_task
 
     async def _create_session(self, room: LiveKitRoom, room_name: str) -> SessionDetails:
         payload = SessionRequest(
@@ -559,7 +638,9 @@ class AvatarSession(BaseAvatarSession):
         self._protocol_started.clear()
         self._protocol_response.clear()
         self._avatar_ready.clear()
-        self._fail_pending_playback()
+        self._last_pong_at = None
+        if self._fail_pending_playback() and self._pending_cancel_sequence is None:
+            self._pending_cancel_sequence = self._next_sequence()
         task = asyncio.create_task(self._reconnect(), name="facemode-ws-reconnect")
         self._reconnect_task = task
         return task
@@ -587,13 +668,20 @@ class AvatarSession(BaseAvatarSession):
                 # _wait_for_send_ready would spin without ever yielding.
                 self._protocol_error = None
                 self._protocol_response.clear()
+                self._protocol_started.clear()
                 refreshed = await self._request_reconnect_session()
                 self.session = refreshed
                 pending = await self._connect_websocket()
                 self._websocket = pending
                 async with self._send_lock:
                     await pending.send(self._start_message())
-                await self._await_reconnect_started(pending)
+                    await self._await_reconnect_started(pending)
+                    if self._pending_cancel_sequence is not None:
+                        await pending.send(json.dumps(
+                            {"type": "cancel_utterance", "seq": self._pending_cancel_sequence},
+                            separators=(",", ":"),
+                        ))
+                        self._pending_cancel_sequence = None
                 adopted = True
                 output = self._audio_output
                 if output is not None:
@@ -616,14 +704,24 @@ class AvatarSession(BaseAvatarSession):
                     f"FaceMode reconnect failed: {error.__class__.__name__}"
                 )
             finally:
+                if not adopted:
+                    self._protocol_started.clear()
+                    self._protocol_response.clear()
                 if pending is not None and not adopted:
                     try:
                         await pending.close()
                     finally:
                         if self._websocket is pending:
                             self._websocket = None
+            if self._session_cleanup_task is not None:
+                self._protocol_error = last_error or FaceModeNotReadyError(
+                    "FaceMode reconnect stopped after a fatal protocol error"
+                )
+                self._protocol_response.set()
+                return
             if attempt < _RECONNECT_MAX_ATTEMPTS:
                 await asyncio.sleep(_RECONNECT_BACKOFF_SECONDS * attempt)
+        self._ensure_session_cleanup()
         self._protocol_error = last_error or FaceModeNotReadyError(
             "FaceMode reconnect attempts exhausted"
         )
@@ -666,6 +764,7 @@ class AvatarSession(BaseAvatarSession):
 
     async def _send_start_utterance(self) -> None:
         await self._send_control("start_utterance", self._next_sequence())
+        self._pending_cancel_sequence = None
 
     async def _send_end_utterance(self, sequence: int) -> bool:
         if not self._protocol_started.is_set():
@@ -674,6 +773,7 @@ class AvatarSession(BaseAvatarSession):
         return True
 
     async def _send_cancel_utterance(self, sequence: int) -> bool:
+        self._pending_cancel_sequence = sequence
         if not self._protocol_started.is_set():
             return False
         await self._send_control("cancel_utterance", sequence)
@@ -777,17 +877,45 @@ class AvatarSession(BaseAvatarSession):
                 "ts": int(time.time() * 1000),
             }, separators=(",", ":")))
 
+    def _pong_timed_out(self) -> bool:
+        last_pong_at = self._last_pong_at
+        return (
+            last_pong_at is not None
+            and time.monotonic() - last_pong_at > _APPLICATION_PONG_TIMEOUT_SECONDS
+        )
+
+    @staticmethod
+    def _abort_websocket_transport(websocket) -> None:
+        transport = getattr(websocket, "transport", None)
+        abort = getattr(transport, "abort", None)
+        if callable(abort):
+            abort()
+
     async def _keepalive_loop(self) -> None:
         try:
             await self._protocol_response.wait()
             if not self._protocol_started.is_set() or self._protocol_error is not None:
                 return
             while not self._stopped:
-                await asyncio.sleep(15.0)
-                if self._websocket is None or self._stopped:
+                await asyncio.sleep(_APPLICATION_KEEPALIVE_SECONDS)
+                websocket = self._websocket
+                if websocket is None or self._stopped:
                     return
+                if self._pong_timed_out():
+                    logger.warning(
+                        "FaceMode keepalive timed out after %.1f seconds without pong; aborting WebSocket",
+                        _APPLICATION_PONG_TIMEOUT_SECONDS,
+                    )
+                    self._abort_websocket_transport(websocket)
+                    continue
                 try:
-                    await self._send_ping()
+                    await asyncio.wait_for(
+                        self._send_ping(), timeout=_APPLICATION_KEEPALIVE_SECONDS
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning("FaceMode keepalive write stalled; aborting WebSocket")
+                    self._abort_websocket_transport(websocket)
+                    continue
                 except Exception as error:
                     if not self._stopped:
                         protocol_error = FaceModeProtocolError(
@@ -883,6 +1011,7 @@ class AvatarSession(BaseAvatarSession):
                 message.get("cycles"),
             )
         elif message_type == "pong":
+            self._last_pong_at = time.monotonic()
             logger.debug("FaceMode keepalive acknowledged")
         elif message_type == "session_ending":
             protocol_error = FaceModeProtocolError(
@@ -901,6 +1030,7 @@ class AvatarSession(BaseAvatarSession):
             self._set_protocol_error(protocol_error)
             logger.error("FaceMode protocol error: %s", protocol_error)
             if bool(message.get("fatal", False)):
+                self._ensure_session_cleanup()
                 return True
         else:
             logger.debug("FaceMode WebSocket unhandled message type: %s", message_type)
@@ -920,6 +1050,7 @@ class AvatarSession(BaseAvatarSession):
                 FaceModeProtocolError("FaceMode server reported an unsupported canonical audio format")
             )
             return
+        self._last_pong_at = time.monotonic()
         self._protocol_started.set()
         self._protocol_response.set()
         logger.info("FaceMode protocol started session=%s", self._session_log_marker)
@@ -1006,15 +1137,26 @@ class AvatarSession(BaseAvatarSession):
             self._fail_pending_playback()
         self._protocol_response.set()
 
-    def _register_pending_playback(self, sequence: int, *, playback_position: float) -> None:
-        self._pending_playback[sequence] = {"position": playback_position}
+    def _register_pending_playback(
+        self,
+        sequence: int,
+        *,
+        playback_position: float,
+        started_at: float | None = None,
+    ) -> None:
+        self._pending_playback[sequence] = {"position": playback_position, "started_at": started_at}
 
     def _report_playback_finished(self, entry: dict[str, Any], *, interrupted: bool) -> None:
         output = self._audio_output
         if output is None:
             return
+        position = float(entry.get("position", 0.0))
+        started_at = entry.get("started_at")
+        if interrupted and isinstance(started_at, (int, float)):
+            elapsed = time.monotonic() - float(started_at)
+            position = max(0.0, min(position, elapsed))
         output.on_playback_finished(
-            playback_position=float(entry.get("position", 0.0)),
+            playback_position=position,
             interrupted=interrupted,
         )
 
@@ -1052,7 +1194,7 @@ class AvatarSession(BaseAvatarSession):
         if entry is not None:
             self._report_playback_finished(entry, interrupted=True)
 
-    def _fail_pending_playback(self) -> None:
+    def _fail_pending_playback(self) -> int:
         """Settle every pending segment as interrupted.
 
         Used when the transport drops or the session stops: the server
@@ -1063,6 +1205,7 @@ class AvatarSession(BaseAvatarSession):
         self._pending_playback.clear()
         for entry in entries:
             self._report_playback_finished(entry, interrupted=True)
+        return len(entries)
 
     def _raise_protocol_error(self) -> None:
         if self._protocol_error is not None:

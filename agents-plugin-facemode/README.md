@@ -65,7 +65,10 @@ polls `GET /api/sessions/{id}` as a guard if a backend ever reports
 The worker connection authenticates with the `facemode.<wsToken>` WebSocket
 subprotocol; each token is single-use. The plugin sends `start` and waits for
 `started` before streaming audio. Both the ingestion readiness budget and the
-WebSocket handshake budget are 240 seconds.
+WebSocket handshake budget are 240 seconds. After negotiation the plugin uses
+canonical application `ping`/`pong` messages rather than native keepalives;
+if no application `pong` arrives for two keepalive intervals, it terminates
+the silent transport and runs the bounded reconnect flow.
 
 ## inputProvider
 

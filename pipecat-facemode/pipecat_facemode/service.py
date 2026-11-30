@@ -74,11 +74,14 @@ _INGESTION_MAX_RETRY_SECONDS = 2.0
 _END_ACK_TIMEOUT_SECONDS = 3.0
 _WS_OPEN_TIMEOUT_SECONDS = 240.0
 _WS_CLOSE_TIMEOUT = 2.0
+_APPLICATION_KEEPALIVE_SECONDS = 15.0
+_APPLICATION_PONG_TIMEOUT_SECONDS = 2 * _APPLICATION_KEEPALIVE_SECONDS
 # Teardown must always complete: every shutdown wait is bounded so a wedged
 # LiveKit stream, send lock, or room disconnect cannot stall the EndFrame path.
 _SHUTDOWN_LOCK_TIMEOUT_SECONDS = 10.0
 _END_SIGNAL_TIMEOUT_SECONDS = 5.0
 _TASK_JOIN_TIMEOUT_SECONDS = 3.0
+_SESSION_CLEANUP_WAIT_SECONDS = 3.0
 _STREAM_CLOSE_TIMEOUT_SECONDS = 2.0
 _ROOM_DISCONNECT_TIMEOUT_SECONDS = 3.0
 _RECONNECT_MAX_ATTEMPTS = 2
@@ -238,6 +241,8 @@ class FaceModeVideoService(FrameProcessor):
         self._protocol_start_sent = False
         self._protocol_error: FaceModeProtocolError | None = None
         self._sequence = 0
+        self._pending_cancel_sequence: int | None = None
+        self._session_cleanup_task: asyncio.Task[None] | None = None
         self._audio_sample_rate: int | None = None
         self._audio_channels: int | None = None
         self._session_log_marker: str | None = None
@@ -254,6 +259,7 @@ class FaceModeVideoService(FrameProcessor):
 
         self._receiver_task: asyncio.Task[Any] | None = None
         self._keepalive_task: asyncio.Task[Any] | None = None
+        self._last_pong_at: float | None = None
         self._utterance_end_task: asyncio.Task[Any] | None = None
         self._track_tasks: dict[str, asyncio.Task[Any]] = {}
         self._track_streams: dict[str, Any] = {}
@@ -391,6 +397,8 @@ class FaceModeVideoService(FrameProcessor):
             self._avatar_ready_event = asyncio.Event()
             self._transport_ready_event = asyncio.Event()
             self._sequence = 0
+            self._pending_cancel_sequence = None
+            self._session_cleanup_task = None
             self._audio_send_due = 0.0
             self._audio_drain_queue = None
             self._audio_drain_task = None
@@ -490,6 +498,38 @@ class FaceModeVideoService(FrameProcessor):
                 track = getattr(publication, "track", None)
                 if track is not None:
                     self._on_track_subscribed(track, publication, participant)
+
+    async def _delete_session(self, session_id: str) -> None:
+        try:
+            timeout = aiohttp.ClientTimeout(total=2.5)
+            headers = {"Authorization": f"Bearer {self.api_key}"}
+            async with aiohttp.ClientSession(timeout=timeout) as client:
+                async with client.delete(
+                    f"{self.api_url}/sessions/{session_id}", headers=headers
+                ) as response:
+                    if response.status not in {200, 202, 404}:
+                        logger.warning(
+                            "FaceMode session cleanup was not accepted session=%s status=%s",
+                            _sanitize_session_marker(session_id),
+                            response.status,
+                        )
+        except Exception as error:
+            logger.warning(
+                "FaceMode session cleanup request failed session=%s error_type=%s",
+                _sanitize_session_marker(session_id),
+                error.__class__.__name__,
+            )
+
+    def _ensure_session_cleanup(self) -> asyncio.Task[None] | None:
+        session = self.session
+        if session is None or self._session_ended_event.is_set():
+            return None
+        if self._session_cleanup_task is None:
+            self._session_cleanup_task = asyncio.create_task(
+                self._delete_session(session.session_id),
+                name="facemode-session-cleanup",
+            )
+        return self._session_cleanup_task
 
     async def _create_session(self, room_name: str) -> SessionDetails:
         request = SessionRequest(
@@ -677,6 +717,10 @@ class FaceModeVideoService(FrameProcessor):
         await self._ensure_protocol_started(
             self._audio_sample_rate or 24_000, self._audio_channels or 1
         )
+        if self._pending_cancel_sequence is not None:
+            sequence = self._pending_cancel_sequence
+            await self._send_control("cancel_utterance", sequence)
+            self._pending_cancel_sequence = None
 
     def _reconnect_blocked(self) -> bool:
         """Return whether transport recovery is currently disallowed."""
@@ -776,6 +820,7 @@ class FaceModeVideoService(FrameProcessor):
                     last_error,
                     self.session.ingestion.ws_token if self.session else None,
                 )
+            self._ensure_session_cleanup()
             self._set_protocol_error(
                 FaceModeProtocolError(
                     "FaceMode WebSocket reconnect failed after "
@@ -847,6 +892,7 @@ class FaceModeVideoService(FrameProcessor):
         self._protocol_started = False
         self._protocol_start_sent = False
         self._protocol_error = None
+        self._last_pong_at = None
         self._protocol_started_event.clear()
 
     async def _request_session_reconnect(self, session: SessionDetails) -> SessionDetails:
@@ -1002,11 +1048,14 @@ class FaceModeVideoService(FrameProcessor):
         if not self._protocol_started:
             raise FaceModeProtocolError("FaceMode protocol negotiation did not start")
 
-    async def _send_control(self, message_type: str) -> None:
+    async def _send_control(self, message_type: str, sequence: int | None = None) -> None:
         if message_type == "ping":
             await self._send_json({"type": "ping", "ts": int(time.time() * 1000)})
             return
-        await self._send_json({"type": message_type, "seq": self._next_sequence()})
+        wire_sequence = self._next_sequence() if sequence is None else sequence
+        await self._send_json({"type": message_type, "seq": wire_sequence})
+        if message_type == "start_utterance":
+            self._pending_cancel_sequence = None
 
     async def _send_binary(self, audio: bytes) -> None:
         if self._protocol_error is not None:
@@ -1120,7 +1169,7 @@ class FaceModeVideoService(FrameProcessor):
     async def _send_json_locked(self, message: dict[str, Any]) -> None:
         websocket = self.websocket
         if websocket is None:
-            return
+            raise FaceModeProtocolError("FaceMode WebSocket is not connected")
         try:
             await websocket.send(json.dumps(message, separators=(",", ":")))
         except Exception as error:
@@ -1164,6 +1213,7 @@ class FaceModeVideoService(FrameProcessor):
                             "FaceMode server reported an unsupported canonical audio format"
                         )
                     self._protocol_started = True
+                    self._last_pong_at = time.monotonic()
                     self._protocol_started_event.set()
                     logger.info("FaceMode protocol started session=%s", self._session_log_marker)
                 elif message_type == "audio_ready":
@@ -1175,6 +1225,7 @@ class FaceModeVideoService(FrameProcessor):
                         message.get("cycles"),
                     )
                 elif message_type == "pong":
+                    self._last_pong_at = time.monotonic()
                     logger.debug("FaceMode keepalive acknowledged")
                 elif message_type == "session_ending":
                     self._transport_terminal = True
@@ -1193,6 +1244,7 @@ class FaceModeVideoService(FrameProcessor):
                     logger.error("FaceMode protocol error code=%s", code)
                     if bool(message.get("fatal", False)):
                         self._transport_terminal = True
+                        self._ensure_session_cleanup()
                     if bool(message.get("fatal", False)) or not self._protocol_started:
                         break
                 else:
@@ -1229,17 +1281,45 @@ class FaceModeVideoService(FrameProcessor):
                         )
                     )
 
+    def _pong_timed_out(self) -> bool:
+        last_pong_at = self._last_pong_at
+        return (
+            last_pong_at is not None
+            and time.monotonic() - last_pong_at > _APPLICATION_PONG_TIMEOUT_SECONDS
+        )
+
+    @staticmethod
+    def _abort_websocket_transport(websocket: Any) -> None:
+        transport = getattr(websocket, "transport", None)
+        abort = getattr(transport, "abort", None)
+        if callable(abort):
+            abort()
+
     async def _keepalive_loop(self) -> None:
         try:
             await self._protocol_started_event.wait()
             if not self._protocol_started or self._protocol_error is not None:
                 return
             while not self._stopping:
-                await asyncio.sleep(15.0)
-                if self.websocket is None or self._stopping:
+                await asyncio.sleep(_APPLICATION_KEEPALIVE_SECONDS)
+                websocket = self.websocket
+                if websocket is None or self._stopping:
                     return
+                if self._pong_timed_out():
+                    logger.warning(
+                        "FaceMode keepalive timed out after %.1f seconds without pong; aborting WebSocket",
+                        _APPLICATION_PONG_TIMEOUT_SECONDS,
+                    )
+                    self._abort_websocket_transport(websocket)
+                    continue
                 try:
-                    await self._send_control("ping")
+                    await asyncio.wait_for(
+                        self._send_control("ping"), timeout=_APPLICATION_KEEPALIVE_SECONDS
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning("FaceMode keepalive write stalled; aborting WebSocket")
+                    self._abort_websocket_transport(websocket)
+                    continue
                 except FaceModeError as error:
                     if not self._stopping:
                         self._set_protocol_error(error)
@@ -1271,8 +1351,10 @@ class FaceModeVideoService(FrameProcessor):
         # is sent even when the client-side utterance already ended: playback of
         # the server-side drain may still be in flight, and a redundant cancel
         # on an idle server queue is harmless.
+        sequence = self._next_sequence()
+        self._pending_cancel_sequence = sequence
         if self._protocol_started and self.websocket is not None:
-            await self._send_control("cancel_utterance")
+            await self._send_control("cancel_utterance", sequence)
 
     def _arm_utterance_end_timer(self) -> None:
         self._cancel_utterance_timer()
@@ -1520,6 +1602,7 @@ class FaceModeVideoService(FrameProcessor):
         self._purge_audio_drain()
         logger.info("FaceMode shutdown: signaling end session")
 
+        session = self.session
         websocket = self.websocket
         if send_end_session and websocket is not None and self._protocol_started:
             # wait_for raises builtin TimeoutError when the server never sends
@@ -1543,6 +1626,18 @@ class FaceModeVideoService(FrameProcessor):
                 )
         self._utterance_active = False
         self._utterance_context_id = None
+        if session is not None and not self._session_ended_event.is_set():
+            # end_session is valid only after canonical start. Pre-start,
+            # half-negotiated, cancelled, and broken-transport sessions still
+            # need HTTP lifecycle cleanup so worker shutdown and billing do not
+            # depend on a dead websocket.
+            cleanup_task = self._ensure_session_cleanup()
+            if cleanup_task is not None:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        asyncio.shield(cleanup_task), timeout=_SESSION_CLEANUP_WAIT_SECONDS
+                    )
+
         logger.info("FaceMode shutdown: cancelling background tasks")
 
         current = asyncio.current_task()
@@ -1626,6 +1721,7 @@ class FaceModeVideoService(FrameProcessor):
 
         self.session = None
         self._session_log_marker = None
+        self._session_cleanup_task = None
         self._protocol_started = False
         self._protocol_start_sent = False
         self._protocol_error = None

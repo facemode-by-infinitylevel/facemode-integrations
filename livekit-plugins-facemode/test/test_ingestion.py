@@ -3,6 +3,7 @@ import json
 import unittest
 from unittest.mock import AsyncMock, patch
 
+import websockets
 from livekit import rtc
 
 from livekit_plugins_facemode import avatar as avatar_module
@@ -93,6 +94,16 @@ class _PostClient:
         return _Request(_Response('{"sessionId":"session-123","ingestion":{"ready":false}}'))
 
 
+class _FakeTransport:
+    def __init__(self, websocket):
+        self.websocket = websocket
+        self.abort_count = 0
+
+    def abort(self):
+        self.abort_count += 1
+        self.websocket.drop(ConnectionError("transport aborted"))
+
+
 class _FakeWebSocket:
     """Wire-level fake for the ingestion socket.
 
@@ -109,6 +120,7 @@ class _FakeWebSocket:
         self.closed = False
         self.close_code = None
         self._queue = asyncio.Queue()
+        self.transport = _FakeTransport(self)
 
     async def send(self, payload):
         if self.closed:
@@ -786,6 +798,118 @@ class LiveKitReconnectTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(socket1.binary_messages(), [frame_a.data.tobytes()])
         self.assertEqual(socket2.binary_messages(), [frame_b.data.tobytes()])
+
+    async def test_silent_socket_is_aborted_and_reconnected(self):
+        """A server that keeps TCP open but never pongs must not freeze the session."""
+        avatar = self._running_avatar()
+        avatar._protocol_started.clear()
+        avatar._protocol_response.clear()
+        ping_count = 0
+        server_connections = []
+
+        async def silent_handler(websocket):
+            nonlocal ping_count
+            server_connections.append(websocket)
+            try:
+                async for raw in websocket:
+                    if isinstance(raw, (bytes, bytearray)):
+                        continue
+                    try:
+                        message = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if message.get("type") == "start":
+                        await websocket.send(json.dumps({
+                            "type": "started",
+                            "session_id": "session-123",
+                            "server_sample_rate": 48000,
+                            "server_channels": 1,
+                        }))
+                    elif message.get("type") == "ping":
+                        ping_count += 1
+                        # Deliberately no pong: the TCP connection remains open
+                        # while the application path goes silent.
+            except websockets.exceptions.ConnectionClosed:
+                pass
+
+        server = await websockets.serve(
+            silent_handler,
+            "127.0.0.1",
+            0,
+            subprotocols=["facemode.token-1"],
+            ping_interval=None,
+        )
+        port = server.sockets[0].getsockname()[1]
+        real_socket = await websockets.connect(
+            f"ws://127.0.0.1:{port}/ws/session-123",
+            subprotocols=["facemode.token-1"],
+            ping_interval=None,
+            compression=None,
+        )
+        avatar._websocket = real_socket
+        socket2 = _FakeWebSocket()
+        connect_calls = []
+        client = _PostClient([self._reconnect_response("token-2")])
+        receiver = asyncio.create_task(avatar._receive_events())
+        keepalive = None
+
+        try:
+            with (
+                patch(
+                    "livekit_plugins_facemode.avatar.websockets.connect",
+                    _fake_connect([socket2], connect_calls),
+                ),
+                patch(
+                    "livekit_plugins_facemode.avatar.aiohttp.ClientSession",
+                    return_value=client,
+                ),
+                patch.object(avatar_module, "_APPLICATION_KEEPALIVE_SECONDS", 0.02),
+                patch.object(avatar_module, "_APPLICATION_PONG_TIMEOUT_SECONDS", 0.04),
+            ):
+                await avatar._ensure_protocol_started(16000, 1)
+                self.assertIsNotNone(avatar._last_pong_at)
+                keepalive = asyncio.create_task(avatar._keepalive_loop())
+
+                await _until(
+                    lambda: avatar._websocket is socket2 and avatar._protocol_started.is_set(),
+                    timeout=5,
+                )
+                await avatar._reconnect_task
+
+                self.assertGreaterEqual(ping_count, 1)
+                self.assertEqual(len(client.posts), 1)
+                self.assertEqual(len(connect_calls), 1)
+
+                socket2.push({"type": "ended"})
+                socket2.drop()
+                await asyncio.wait_for(receiver, timeout=5)
+        finally:
+            if keepalive is not None and not keepalive.done():
+                keepalive.cancel()
+                try:
+                    await keepalive
+                except asyncio.CancelledError:
+                    pass
+            if not receiver.done():
+                receiver.cancel()
+                try:
+                    await receiver
+                except asyncio.CancelledError:
+                    pass
+            try:
+                await real_socket.close()
+            except Exception:
+                pass
+            for websocket in server_connections:
+                try:
+                    await websocket.close()
+                except Exception:
+                    pass
+            server.close()
+            try:
+                await asyncio.wait_for(server.wait_closed(), timeout=2)
+            except Exception:
+                pass
 
     async def test_no_reconnect_when_stopped(self):
         avatar = self._running_avatar()

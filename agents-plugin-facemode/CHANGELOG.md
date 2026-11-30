@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-11-30
+
+### Fixed
+
+- Added an application-level pong watchdog that detects silent WebSocket transports, aborts the dead socket, and uses the existing bounded reconnect path. Native WebSocket pong remains insufficient because it cannot prove worker liveness through the production relay.
+- Pre-negotiation sockets that stay silent before the first audio format is known are now expired conservatively and replaced on first speech instead of becoming permanently unusable.
+- Startup cancellation now closes half-started sessions reliably, keeps the created session id available for rollback deletion, handles aborted WebSocket handshakes without unhandled errors, and no longer treats a close before the first start as final cleanup.
+- Session creation is no longer aborted in a way that can lose the returned id after the server has already created a billable worker. Cancellation is handled after the bounded creation response so rollback can delete the session.
+- Audio frames and control frames are now tied to the WebSocket generation that accepted them. Reconnect negotiation, utterance redeclaration, cancel replay, and retry acknowledgement handling are ordered so undeclared or stale audio is not sent on a replacement socket.
+- Interrupted in-flight captures now observe `clearBuffer` even when the interruption happens while the capture is waiting in negotiation or reconnect. The framework segment is settled exactly once and audio from the interrupted reply is not sent late.
+- Failed capture or end sends now settle their framework playback segments instead of leaving `waitForPlayout` blocked.
+- Interrupted playback reports elapsed playback time bounded by the submitted duration, while confirmed `utterance_ended` completion still reports full duration.
+- Terminal session cleanup is tracked as a promise and awaited by shutdown or rollback instead of being fire-and-forget.
+- Avatar video readiness now requires the configured or server-provided avatar participant identity, so another participant's camera cannot satisfy worker readiness.
+- Room name and avatar identity fallbacks now work before the LiveKit room is connected, including nested room metadata returned by the API.
+
+### Security
+
+- Known audit status: `npm audit` reports 4 moderate-severity findings in `glob`/`minimatch`, transitive dependencies of `@livekit/agents`. The vulnerable code is reached through the throws-transformer build-time tooling rather than runtime session or media handling, and the only automated fix requires a breaking major downgrade of `@livekit/agents`, so the findings are documented rather than fixed in this patch release.
+
 ## [0.3.1] - 2026-11-29
 
 ### Fixed

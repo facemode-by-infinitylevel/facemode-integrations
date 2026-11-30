@@ -1,6 +1,6 @@
 {
   "name": "@facemode/agents-plugin-facemode",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "FaceMode avatar integration for LiveKit Agents",
   "license": "Apache-2.0",
   "repository": {

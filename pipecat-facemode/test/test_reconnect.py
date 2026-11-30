@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -66,6 +67,16 @@ class _RecordingClient:
         return _Request(response)
 
 
+class _FakeTransport:
+    def __init__(self, websocket):
+        self.websocket = websocket
+        self.abort_count = 0
+
+    def abort(self):
+        self.abort_count += 1
+        self.websocket.drop(ConnectionError("transport aborted"))
+
+
 class _FakeWebSocket:
     """Queue-driven websocket fake following the async-iterator protocol."""
 
@@ -75,6 +86,7 @@ class _FakeWebSocket:
         self.closed = False
         self.close_code = None
         self._queue = asyncio.Queue()
+        self.transport = _FakeTransport(self)
 
     def __aiter__(self):
         return self
@@ -200,6 +212,17 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
         self.service = service
         return service
 
+    async def test_control_send_fails_when_socket_disappears_after_transport_wait(self):
+        client = _RecordingClient()
+        service = self._started_service(client, _FakeWebSocket())
+        service.websocket = None
+        service._pending_cancel_sequence = 7
+
+        with self.assertRaises(FaceModeProtocolError):
+            await service._send_control("start_utterance")
+
+        self.assertEqual(service._pending_cancel_sequence, 7)
+
     async def test_transport_loss_reconnects_with_fresh_token_and_resumes(self):
         ws1 = _FakeWebSocket()
         ws2 = _started_socket()
@@ -256,6 +279,39 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results, [True, True])
         self.assertEqual(len(client.post_calls), 1)
         connect.assert_awaited_once()
+
+    async def test_silent_socket_watchdog_aborts_and_reconnects(self):
+        ws1 = _FakeWebSocket()
+        ws2 = _started_socket()
+        client = _RecordingClient(
+            posts=[_Response(_reconnect_payload("token-silent-recovery"))]
+        )
+        service = self._started_service(client, ws1)
+        service._last_pong_at = time.monotonic()
+        connect = AsyncMock(return_value=ws2)
+
+        with (
+            patch("pipecat_facemode.service.websockets.connect", connect),
+            patch.object(service_module, "_APPLICATION_KEEPALIVE_SECONDS", 0.02),
+            patch.object(service_module, "_APPLICATION_PONG_TIMEOUT_SECONDS", 0.04),
+        ):
+            receiver = asyncio.create_task(service._receive_events())
+            service._receiver_task = receiver
+            service._keepalive_task = asyncio.create_task(service._keepalive_loop())
+            for _ in range(200):
+                if service.websocket is ws2 and service._protocol_started:
+                    break
+                await _REAL_SLEEP(0.01)
+            else:
+                self.fail("silent socket did not abort and reconnect")
+
+        self.assertGreaterEqual(ws1.transport.abort_count, 1)
+        self.assertEqual(len(client.post_calls), 1)
+        connect.assert_awaited_once()
+        self.assertIs(service.websocket, ws2)
+        self.assertTrue(service._protocol_started)
+        self.assertIsNone(service._protocol_error)
+        self.assertIn("ping", [json.loads(text)["type"] for text in ws1.sent_text])
 
     async def test_each_attempt_uses_a_unique_token(self):
         ws1 = _FakeWebSocket()

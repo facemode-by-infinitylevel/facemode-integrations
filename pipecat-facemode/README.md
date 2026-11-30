@@ -141,7 +141,7 @@ On `StartFrame`, the service:
 3. When the response has `ingestion.ready: false`, polls `GET {api_url}/sessions/{id}` using bounded backoff for up to 240 seconds until ready WebSocket credentials are available; `FAILED` or `ENDED` worker states stop the wait immediately. Room credentials from the initial response remain in memory and are not expected in the status response.
 4. Opens the returned WebSocket with the `facemode.<ws-token>` subprotocol, compression disabled, native keepalives disabled, a 240-second open timeout, and optional backend-provided `ingestion.headers` forwarded unchanged. This package requires `websockets>=14`, so it uses the `additional_headers` API and never falls back to an unaffinitized connection.
 5. Starts the receive task, sends canonical `start` from the pipeline `StartFrame`, and waits for a validated `started` response.
-6. Starts application keepalives only after negotiation succeeds, preserving the protocol requirement that `start` is the first application message.
+6. Starts application keepalives only after negotiation succeeds, preserving the protocol requirement that `start` is the first application message. If no application `pong` arrives for two keepalive intervals, the service aborts the silent transport and runs its bounded reconnect flow.
 
 Call `await service.wait_for_avatar()` when an application needs to wait for
 FaceMode's `audio_ready` event or the first room video frame before announcing

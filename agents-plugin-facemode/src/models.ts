@@ -69,10 +69,11 @@ export function parseSessionDetails(
   }
   const headers = parseHeaders(ingestion.headers);
 
+  const room = parseRoom(root.room ?? session.room, root, session, fallback?.room);
   return {
     sessionId,
-    roomName: firstText(root.roomName, session.roomName, fallback?.roomName),
-    room: parseRoom(root.room ?? session.room, root, session, fallback?.room),
+    roomName: firstText(root.roomName, session.roomName, room.name, fallback?.roomName),
+    room,
     ingestion: {
       ready,
       ...(typeof ingestion.authority === 'string' ? { authority: ingestion.authority } : {}),

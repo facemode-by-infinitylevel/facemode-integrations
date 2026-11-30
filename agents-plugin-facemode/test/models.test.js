@@ -28,6 +28,17 @@ test('parses a pending canonical ingestion assignment without credentials', () =
     authority: 'websocket',
   });
   assert.equal(details.workerStatus, 'ASSIGNING');
+  assert.equal(details.roomName, 'room-123');
+});
+
+test('uses the nested room name when explicit room-name fields are absent', () => {
+  const details = parseSessionDetails({
+    sessionId: 'session-123',
+    room,
+    ingestion: { ready: false },
+  });
+
+  assert.equal(details.roomName, 'room-123');
 });
 
 test('preserves room credentials while parsing a ready polling response', () => {

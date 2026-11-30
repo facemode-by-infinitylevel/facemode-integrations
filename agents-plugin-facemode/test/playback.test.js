@@ -72,6 +72,7 @@ function makeAvatar(overrides = {}) {
   avatar.stopped = false;
   avatar.sessionTerminated = false;
   avatar.reconnectPromise = null;
+  avatar.socketGeneration = 0;
   avatar.protocolError = null;
   avatar.protocolStartedAck = false;
   avatar.protocolStarted = null;

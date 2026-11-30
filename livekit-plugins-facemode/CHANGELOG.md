@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-11-30
+
+### Fixed
+
+- Added an application-level pong watchdog that detects silent WebSocket transports, aborts the dead socket, and uses the existing bounded reconnect path. Native WebSocket pong remains insufficient because it cannot prove worker liveness through the production relay.
+- Capture failures after the framework counted a playback segment now settle that segment as interrupted before re-raising, so `wait_for_playout` and later speech accounting cannot remain permanently blocked.
+- Keepalive writes are bounded. A ping stuck behind a wedged transport or send lock now aborts the socket so recovery can proceed.
+- Reconnect renegotiation now clears readiness for every failed attempt, waits for the fresh socket's own `started` acknowledgement, and holds the send lock through start acknowledgement and cancel replay so new speech cannot overtake the replayed cancel.
+- A failed reconnect attempt now clears both readiness wakeup events, preventing a send-readiness busy loop during retry backoff.
+- Fatal server errors during reconnect are terminal for the session instead of being cleared and retried while deletion is already running.
+- Playback ledger entries registered by `end_utterance` are dropped when the send either fails cleanly or raises after a latched protocol error.
+- Terminal sessions now schedule best-effort HTTP cleanup for authoritative fatal errors and reconnect exhaustion, while shutdown reuses the same cleanup operation.
+- Fallback session deletion is now one short bounded request so local teardown is not delayed beyond job shutdown deadlines and no retry outlives the job HTTP client.
+
 ## [0.3.1] - 2026-11-29
 
 ### Fixed

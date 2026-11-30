@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import test from 'node:test';
+import { performance } from 'node:perf_hooks';
+import test, { mock } from 'node:test';
+import { voice } from '@livekit/agents';
 import WebSocket, { WebSocketServer } from 'ws';
 
 import * as avatarModule from '../dist/avatar.js';
@@ -44,6 +46,7 @@ function testDeferred() {
     resolve = res;
     reject = rej;
   });
+  promise.catch(() => undefined);
   return { resolve, reject, promise };
 }
 
@@ -87,11 +90,13 @@ function makeAvatar(overrides = {}) {
   avatar.stopped = false;
   avatar.sessionTerminated = false;
   avatar.reconnectPromise = null;
+  avatar.socketGeneration = 0;
   avatar.protocolError = null;
   avatar.protocolStartedAck = false;
   avatar.protocolStarted = null;
   avatar.sessionEnded = null;
   avatar.keepaliveTimer = null;
+  avatar.lastPongAt = null;
   avatar.websocket = null;
   avatar.sessionLogMarker = 'session-123';
   avatar.avatarVideoResolve = null;
@@ -366,18 +371,67 @@ test('polls pending ingestion until a ready assignment preserves room credential
 });
 
 
-test('does not surface remote WebSocket close reasons', () => {
+test('stop during ingestion polling cancels startup and cleans the created session', async () => {
+  const baseStart = mock.method(voice.AvatarSession.prototype, 'start', async () => {});
+  const baseClose = mock.method(voice.AvatarSession.prototype, 'aclose', async () => {});
+  const calls = [];
+  const stub = stubFetch((url, init) => {
+    calls.push({ url, method: init?.method || 'GET' });
+    if (url.endsWith('/sessions') && init?.method === 'POST') {
+      return new Response(JSON.stringify({
+        sessionId: 'session-123',
+        room: ROOM,
+        workerStatus: 'ASSIGNING',
+        ingestion: { ready: false, authority: 'websocket' },
+      }), { status: 201, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (url.includes('/sessions/session-123') && init?.method === 'DELETE') {
+      return new Response('', { status: 204 });
+    }
+    return new Promise((resolve) => setTimeout(() => resolve(new Response(JSON.stringify({
+      sessionId: 'session-123',
+      workerStatus: 'ASSIGNING',
+      ingestion: { ready: false },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } })), 500));
+  });
+
+  const avatar = new AvatarSession({
+    apiKey: 'api-key',
+    avatarId: 'avatar-1',
+    apiUrl: 'https://api.example.test/api',
+  });
+  try {
+    const startPromise = avatar.start({}, {}, { room: ROOM });
+    await waitFor(() => calls.some((call) => call.url.endsWith('/sessions/session-123') && call.method === 'GET'));
+    await avatar.stop();
+    await assert.rejects(startPromise, /startup was cancelled/);
+    await waitFor(() => calls.some((call) => call.url.includes('/sessions/session-123') && call.method === 'DELETE'));
+    assert.equal(avatar.websocket, null);
+  } finally {
+    stub.restore();
+    baseStart.mock.restore();
+    baseClose.mock.restore();
+    cleanupAvatar(avatar);
+  }
+});
+
+test('does not surface remote WebSocket close reasons', async () => {
   const remoteMarker = 'remote-close-credential-marker';
   const avatar = Object.create(AvatarSession.prototype);
   avatar.stopped = false;
   avatar.sessionTerminated = false;
   avatar.sessionLogMarker = 'session-123';
+  avatar.inputFormat = { sampleRate: 24000, channels: 2 };
+  avatar.protocolStartedAck = false;
+  avatar.reconnectPromise = null;
   avatar.stopApplicationKeepalive = () => {};
   avatar.setProtocolError = (error) => {
     avatar.protocolError = error;
   };
   const socket = new EventEmitter();
   avatar.websocket = socket;
+  avatar.protocolStarted = testDeferred();
+  avatar.protocolStarted.socket = socket;
 
   const loggerKey = Symbol.for('@livekit/agents:logger');
   const originalLogger = globalThis[loggerKey];
@@ -394,8 +448,12 @@ test('does not surface remote WebSocket close reasons', () => {
   }
 
   assert.equal(avatar.websocket, null);
-  assert.match(avatar.protocolError.message, /code=4001/);
-  assert.equal(avatar.protocolError.message.includes(remoteMarker), false);
+  await assert.rejects(avatar.protocolStarted.promise, /code=4001/);
+  await assert.rejects(avatar.protocolStarted.promise, (error) => {
+    assert.equal(error.message.includes(remoteMarker), false);
+    return true;
+  });
+  assert.equal(avatar.protocolError ?? null, null);
 });
 
 
@@ -522,6 +580,95 @@ test('reconnects on transport loss with a fresh one-time token and resumes the s
   }
 });
 
+test('terminates and reconnects when application pongs stop on a silent socket', async () => {
+  const worker1 = new FakeWorker();
+  const worker2 = new FakeWorker();
+  await worker1.listen();
+  await worker2.listen();
+
+  const avatar = makeAvatar();
+  const stub = stubFetch((url) => {
+    if (url.endsWith('/sessions/session-123/reconnect')) {
+      return new Response(JSON.stringify({
+        room: ROOM,
+        workerStatus: 'ACTIVE',
+        ingestion: { ready: true, url: worker2.url, wsToken: 'token-2' },
+      }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response('{}', { status: 404 });
+  });
+
+  const originalSetInterval = globalThis.setInterval;
+  const timers = [];
+  let keepaliveCallback = null;
+  globalThis.setInterval = (callback, ...args) => {
+    keepaliveCallback = callback;
+    const timer = originalSetInterval(() => {}, 60000);
+    timers.push(timer);
+    return timer;
+  };
+
+  try {
+    const deadSocket = await connectAndStart(avatar, worker1);
+    avatar.stopApplicationKeepalive();
+    avatar.startApplicationKeepalive();
+    assert.equal(typeof keepaliveCallback, 'function');
+
+    avatar.lastPongAt = performance.now();
+    keepaliveCallback();
+    await waitFor(() => worker1.parsed('ping').length === 1);
+
+    avatar.lastPongAt = performance.now() - 31000;
+    keepaliveCallback();
+
+    await waitFor(() => (
+      avatar.websocket !== null
+      && avatar.websocket !== deadSocket
+      && avatar.protocolStartedAck === true
+      && stub.calls.length === 1
+    ));
+
+    assert.equal(worker2.subprotocols[0], 'facemode.token-2');
+    assert.equal(worker2.parsed('start').length, 1);
+    assert.equal(worker1.parsed('ping').length, 1);
+  } finally {
+    globalThis.setInterval = originalSetInterval;
+    for (const timer of timers) clearInterval(timer);
+    stub.restore();
+    cleanupAvatar(avatar);
+    await worker1.close();
+    await worker2.close();
+  }
+});
+
+test('negotiation failure settles the shared promise for later speech', async () => {
+  const worker = new FakeWorker({ autoStart: false });
+  await worker.listen();
+  const avatar = makeAvatar();
+  try {
+    const socket = await avatar.connectWebSocket(worker.url, 'token-1');
+    avatar.websocket = socket;
+    avatar.bindWebSocketEvents(socket);
+    avatar.protocolStarted = testDeferred();
+    avatar.sessionEnded = testDeferred();
+
+    avatar.protocolResponseTimeoutMs = 20;
+    await assert.rejects(
+      avatar.ensureProtocolStarted(24000, 2),
+      /reconnect failed|protocol negotiation timed out/,
+    );
+    assert.ok(avatar.protocolError instanceof Error);
+
+    await assert.rejects(
+      avatar.ensureProtocolStarted(24000, 2),
+      /reconnect failed|protocol negotiation timed out/,
+    );
+  } finally {
+    cleanupAvatar(avatar);
+    await worker.close();
+  }
+});
+
 test('keeps at most one reconnect in flight', async () => {
   const worker = new FakeWorker();
   await worker.listen();
@@ -576,7 +723,8 @@ test('reconnect exhaustion surfaces a typed error and never reuses tokens', asyn
     await waitFor(() => avatar.protocolError !== null && avatar.reconnectPromise === null);
 
     assert.ok(avatar.protocolError instanceof FaceModeProtocolError);
-    assert.equal(stub.calls.length, 2);
+    assert.equal(stub.calls.filter((call) => call.url.endsWith('/reconnect')).length, 2);
+    assert.equal(stub.calls.filter((call) => call.init?.method === 'DELETE').length, 1);
     assert.deepEqual(worker2.subprotocols, [
       'facemode.reconnect-token-1',
       'facemode.reconnect-token-2',
@@ -632,7 +780,8 @@ test('does not reconnect after a fatal protocol error', async () => {
     assert.ok(avatar.protocolError instanceof FaceModeProtocolError);
     worker.terminateAll();
     await delay(200);
-    assert.equal(stub.calls.length, 0);
+    assert.equal(stub.calls.filter((call) => call.url.endsWith('/reconnect')).length, 0);
+    assert.equal(stub.calls.filter((call) => call.init?.method === 'DELETE').length, 1);
   } finally {
     stub.restore();
     cleanupAvatar(avatar);
@@ -661,7 +810,7 @@ test('does not reconnect after the worker ends the session', async () => {
   }
 });
 
-test('does not reconnect when the socket drops before protocol start', async () => {
+test('does not fatal-error or reconnect when an idle socket drops before negotiation', async () => {
   const worker = new FakeWorker({ autoStart: false });
   await worker.listen();
 
@@ -673,11 +822,11 @@ test('does not reconnect when the socket drops before protocol start', async () 
     avatar.websocket = socket;
     avatar.bindWebSocketEvents(socket);
     avatar.protocolStarted = testDeferred();
+    avatar.inputFormat = null;
     worker.terminateAll();
-    await waitFor(() => avatar.protocolError !== null);
-    await delay(100);
+    await delay(150);
     assert.equal(stub.calls.length, 0);
-    assert.match(avatar.protocolError.message, /closed unexpectedly/);
+    assert.equal(avatar.protocolError, null);
   } finally {
     stub.restore();
     cleanupAvatar(avatar);
