@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-24
+
+### Fixed
+
+- The package now installs on Python 3.11 and 3.12. The published metadata incorrectly required Python 3.13 or later even though `pipecat-ai` itself supports Python 3.11 and later, so `pip install` failed with no matching distribution on older interpreters. The floor is now `>=3.11` (Python 3.10 is impossible because `pipecat-ai` itself requires 3.11), verified with the full test suite passing on Python 3.11 and 3.12 against `pipecat-ai` 1.19.0.
+- Exception objects are no longer interpolated into log message text in the WebSocket receiver error path; it now logs a static message with `exc_info`, matching the redaction-safe logging pattern already used elsewhere in the package.
+- Fixed a timing-sensitive reconnect watchdog test that could fail because of machine scheduling rather than code behavior. Windows asyncio sleeps quantize to roughly 15.6 ms ticks, so the test's compressed 20/40 ms keepalive windows made the outcome timing-dependent; the compressed pong timeout is now 120 ms. Test-only change with no runtime effect.
+
+### Changed
+
+- README corrections: `input_provider` now carries an explicit warning that the `deepgram` and `gemini` values switch the worker to provider-native wire parsing, which is incompatible with the canonical protocol this service speaks. Most users should omit `input_provider`.
+
+### Security
+
+- Known audit status: `pip-audit` reports CVE-2026-137940 in `pillow` 13.0.0, a transitive dependency of `pipecat-ai` (this service never calls pillow directly). The issue is a crash-only denial of service in pillow's ImageMath divide/modulo operators when fed crafted TIFF images; pipecat does not evaluate ImageMath expressions on untrusted images in any path this service uses. pillow 13.0.0 is the latest published release, so no fixed version exists yet; fresh installs already receive the newest pillow allowed by `pipecat-ai` (`>=11.1.0,<14`) automatically.
+
 ## [0.3.2] - 2026-11-30
 
 ### Fixed

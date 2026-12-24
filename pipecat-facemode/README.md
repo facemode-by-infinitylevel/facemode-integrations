@@ -33,7 +33,7 @@ From this directory:
 pip install .
 ```
 
-The package requires Python 3.13 or later and supports `pipecat-ai>=1.7,<2`, `livekit>=1.1,<2`, `daily-python>=0.31,<1` (optional), `aiohttp>=3.10,<4`, `websockets>=14,<17`, and `numpy>=2,<3`.
+The package requires Python 3.11 or later and supports `pipecat-ai>=1.7,<2`, `livekit>=1.1,<2`, `daily-python>=0.31,<1` (optional), `aiohttp>=3.10,<4`, `websockets>=14,<17`, and `numpy>=2,<3`.
 
 ## Basic usage
 
@@ -126,7 +126,7 @@ On `StartFrame`, the service:
    ```json
    {
      "avatarId": "avatar-id",
-     "inputProvider": "deepgram",
+     "inputProvider": "cartesia",
      "room": {
        "type": "livekit",
        "url": "wss://project.livekit.cloud",
@@ -134,6 +134,13 @@ On `StartFrame`, the service:
      }
    }
    ```
+
+   Do not configure `deepgram` or `gemini` as the input provider when using
+   this service: those two values switch the worker to provider-native wire
+   parsing (for piping a raw Deepgram Voice Agent or Gemini Live stream into
+   FaceMode without translation), which is incompatible with the canonical
+   protocol this service speaks. The remaining values are descriptive hints
+   only, and most users should omit `input_provider` entirely.
 
    A `201` response returns `ingestion.ready: true` with the worker WebSocket
    `url` and a one-time `wsToken` immediately.

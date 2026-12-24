@@ -22,9 +22,9 @@ export default defineAgent({
       apiKey: process.env.FACEMODE_API_KEY ?? '',
       avatarId: process.env.FACEMODE_AVATAR_ID,
       apiUrl: process.env.FACEMODE_API_URL,
-      // Optional session input provider: deepgram | gemini | gnani |
-      // elevenlabs | openai | cartesia | sarvam | custom.
-      inputProvider: 'deepgram',
+      // inputProvider is intentionally omitted: this plugin speaks the
+      // canonical PCM protocol, and the deepgram/gemini values would switch
+      // the worker to provider-native parsing that is incompatible with it.
     });
     await ctx.connect();
     await avatar.start(session, ctx.room, {

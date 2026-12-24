@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-24
+
+### Fixed
+
+- The package now installs on Python 3.10 through 3.12. The published metadata incorrectly required Python 3.13 or later even though `livekit-agents` itself supports Python 3.10 and later, so `pip install` failed with no matching distribution on older interpreters. The floor is now `>=3.10`, verified with the full test suite passing on Python 3.10, 3.11, and 3.12 against `livekit-agents` 1.9.7.
+- Exception objects are no longer interpolated into log message text. Error paths now log a static message with `exc_info`, keeping server-supplied detail out of the primary log line and routing traceback formatting through the standard logging channel, matching upstream LiveKit PII-redaction logging conventions.
+
+### Changed
+
+- README corrections: the one-time `wsToken` lifetime is documented as about 6 minutes rather than 15, and `input_provider` now carries an explicit warning that the `deepgram` and `gemini` values switch the worker to provider-native wire parsing, which is incompatible with the canonical protocol this plugin speaks. Most users should omit `input_provider`.
+
 ## [0.3.2] - 2026-11-30
 
 ### Fixed

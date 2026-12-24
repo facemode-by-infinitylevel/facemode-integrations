@@ -29,7 +29,6 @@ import { AvatarSession } from '@facemode/agents-plugin-facemode';
 const avatar = new AvatarSession({
   apiKey: process.env.FACEMODE_API_KEY!,
   avatarId: process.env.FACEMODE_AVATAR_ID,
-  inputProvider: 'deepgram', // optional session input provider
 });
 
 await avatar.start(agentSession, ctx.room, {
@@ -55,7 +54,8 @@ negotiation; the declared rate must match the actual PCM data.
 ## Session creation
 
 `POST /api/sessions` returns `201` immediately with `ready: true`, the worker
-WebSocket `url`, and a one-time `wsToken` (about 15 minutes). The plugin still
+WebSocket `url`, and a one-time `wsToken` (short-lived, about 6 minutes; it
+only establishes the connection). The plugin connects immediately and still
 polls `GET /api/sessions/{id}` as a guard if a backend ever reports
 `ready: false`, but an already-ready create response skips polling entirely.
 `FAILED` and `ENDED` worker states short-circuit immediately.
@@ -76,6 +76,14 @@ the silent transport and runs the bounded reconnect flow.
 provider. Supported values: `deepgram`, `gemini`, `gnani`, `elevenlabs`,
 `openai`, `cartesia`, `sarvam`, `custom`. It is sent on session creation only
 when set.
+
+Warning: this plugin always speaks the canonical FaceMode protocol, so do not
+set `deepgram` or `gemini` here. Those two values switch the worker to
+provider-native wire parsing (for piping a raw Deepgram Voice Agent or Gemini
+Live stream into FaceMode without translation), which is incompatible with the
+canonical `start` handshake and control messages this plugin sends. The
+remaining values are descriptive hints only and do not change the protocol;
+most plugin users should simply omit `inputProvider`.
 
 ## Auto-reconnect
 

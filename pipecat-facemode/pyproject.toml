@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pipecat-facemode"
-version = "0.3.2"
+version = "0.3.3"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{name = "FaceMode"}]
@@ -12,13 +12,15 @@ keywords = ["pipecat", "avatar", "facemode", "ai", "video", "realtime", "livekit
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Multimedia :: Video",
 ]
 
 description = "FaceMode avatar integration for Pipecat"
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.11"
 dependencies = [
     "pipecat-ai>=1.7,<2",
     "livekit>=1.1,<2",

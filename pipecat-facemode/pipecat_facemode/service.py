@@ -1268,7 +1268,7 @@ class FaceModeVideoService(FrameProcessor):
                     )
                 )
                 self._set_protocol_error(protocol_error)
-                logger.warning("%s", protocol_error)
+                logger.warning("FaceMode WebSocket receiver stopped", exc_info=protocol_error)
         else:
             if not self._stopping:
                 if await self._maybe_recover_transport(websocket):

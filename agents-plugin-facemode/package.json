@@ -1,6 +1,6 @@
 {
   "name": "@facemode/agents-plugin-facemode",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "FaceMode avatar integration for LiveKit Agents",
   "license": "Apache-2.0",
   "repository": {
@@ -43,7 +43,7 @@
   "dependencies": {
     "@livekit/agents": "1.9.2",
     "@livekit/rtc-node": "1.1.0",
-    "ws": "8.22.0"
+    "ws": "8.23.4"
   },
   "overrides": {
     "@livekit/agents": {

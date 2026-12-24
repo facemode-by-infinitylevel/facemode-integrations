@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-24
+
+### Fixed
+
+- Updated the direct `ws` dependency from 8.22.0 to 8.23.4, resolving the high-severity advisory GHSA-37g9-w4hg-h9qr (memory exhaustion via unbounded automatic pong responses). `ws` is the runtime WebSocket client this plugin uses for the FaceMode ingestion connection.
+
+### Changed
+
+- README/example corrections: the one-time `wsToken` lifetime is documented as about 6 minutes rather than 15, and `inputProvider` documentation now warns that the `deepgram` and `gemini` values switch the worker to provider-native wire parsing, which is incompatible with the canonical protocol this plugin speaks. The basic-agent example no longer sets `inputProvider`. No other functional or runtime changes; released in lockstep with `livekit-plugins-facemode` 0.3.3 and `pipecat-facemode` 0.3.3 (shared protocol family), which fix incorrect Python version floors that blocked installation on Python 3.10-3.12.
+
+### Security
+
+- Known audit status: `npm audit` reports 2 moderate-severity findings in `glob`/`minimatch`, transitive dependencies of `@livekit/agents` reached only through the throws-transformer build-time tooling rather than runtime session or media handling. They cannot be fixed without a breaking change to the `@livekit/agents` dependency chain, so they are documented rather than fixed in this patch release.
+
 ## [0.3.2] - 2026-11-30
 
 ### Fixed

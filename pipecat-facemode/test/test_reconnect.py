@@ -293,7 +293,7 @@ class ReconnectTests(unittest.IsolatedAsyncioTestCase):
         with (
             patch("pipecat_facemode.service.websockets.connect", connect),
             patch.object(service_module, "_APPLICATION_KEEPALIVE_SECONDS", 0.02),
-            patch.object(service_module, "_APPLICATION_PONG_TIMEOUT_SECONDS", 0.04),
+            patch.object(service_module, "_APPLICATION_PONG_TIMEOUT_SECONDS", 0.12),
         ):
             receiver = asyncio.create_task(service._receive_events())
             service._receiver_task = receiver
