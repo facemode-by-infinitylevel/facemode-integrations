@@ -1,0 +1,260 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Weekly Monday 05:30 UTC (catches silent upstream 1.x breakages even when repo is quiet)
+    - cron: '30 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  livekit-python:
+    name: livekit-plugins-facemode (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: '3.10'
+            experimental: false
+          - python-version: '3.11'
+            experimental: false
+          - python-version: '3.12'
+            experimental: false
+          - python-version: '3.13'
+            experimental: false
+          - python-version: '3.14'
+            experimental: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: 'pip'
+          cache-dependency-path: livekit-plugins-facemode/pyproject.toml
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install package from working tree
+        run: python -m pip install ./livekit-plugins-facemode
+
+      - name: Check dependency consistency
+        run: python -m pip check
+
+      - name: Verify installed wheel and log versions
+        working-directory: ${{ runner.temp }}
+        run: |
+          python - <<'EOF'
+          import importlib.metadata as md
+          import os
+          import pathlib
+          import sys
+          import livekit_plugins_facemode as pkg
+
+          pkg_path = pathlib.Path(pkg.__file__).resolve()
+          workspace = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          prefix = pathlib.Path(sys.prefix).resolve()
+          print(f"Python: {sys.version}")
+          print(f"Imported from: {pkg_path}")
+          assert not pkg_path.is_relative_to(workspace), f"Imported from workspace instead of wheel: {pkg_path}"
+          assert pkg_path.is_relative_to(prefix), f"Expected import under {prefix}, got {pkg_path}"
+
+          lines = [
+              f"### livekit-plugins-facemode (Python {sys.version.split()[0]})",
+              f"- `livekit-plugins-facemode`: `{md.version('livekit-plugins-facemode')}`",
+              f"- `livekit-agents`: `{md.version('livekit-agents')}`",
+              f"- `livekit`: `{md.version('livekit')}`",
+              f"- `websockets`: `{md.version('websockets')}`",
+              f"- `aiohttp`: `{md.version('aiohttp')}`",
+          ]
+          print("\n".join(lines))
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write("\n".join(lines) + "\n\n")
+          EOF
+
+      - name: Run unittest suite
+        working-directory: ${{ runner.temp }}
+        run: >-
+          python -m unittest discover
+          -s "$GITHUB_WORKSPACE/livekit-plugins-facemode/test"
+          -t "$GITHUB_WORKSPACE/livekit-plugins-facemode/test"
+          -v
+
+  pipecat-python:
+    name: pipecat-facemode (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # pipecat-ai itself requires Python >=3.11; do not add 3.10 here.
+          - python-version: '3.11'
+            install-target: './pipecat-facemode[daily]'
+            label: 'py3.11-daily'
+            experimental: false
+          - python-version: '3.12'
+            install-target: './pipecat-facemode[daily]'
+            label: 'py3.12-daily'
+            experimental: false
+          - python-version: '3.13'
+            install-target: './pipecat-facemode[daily]'
+            label: 'py3.13-daily'
+            experimental: false
+          - python-version: '3.14'
+            install-target: './pipecat-facemode[daily]'
+            label: 'py3.14-daily'
+            experimental: true
+          # Verify LiveKit-only users without [daily] still install and pass cleanly (skipped=1 expected).
+          - python-version: '3.12'
+            install-target: './pipecat-facemode'
+            label: 'py3.12-no-daily'
+            experimental: false
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: 'pip'
+          cache-dependency-path: pipecat-facemode/pyproject.toml
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install package from working tree
+        env:
+          INSTALL_TARGET: ${{ matrix.install-target }}
+        run: python -m pip install "$INSTALL_TARGET"
+
+      - name: Check dependency consistency
+        run: python -m pip check
+
+      - name: Verify installed wheel and log versions
+        working-directory: ${{ runner.temp }}
+        env:
+          INSTALL_TARGET: ${{ matrix.install-target }}
+        run: |
+          python - <<'EOF'
+          import importlib.metadata as md
+          import os
+          import pathlib
+          import sys
+          import pipecat_facemode as pkg
+
+          pkg_path = pathlib.Path(pkg.__file__).resolve()
+          workspace = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          prefix = pathlib.Path(sys.prefix).resolve()
+          install_target = os.environ["INSTALL_TARGET"]
+          print(f"Python: {sys.version}")
+          print(f"Install target: {install_target}")
+          print(f"Imported from: {pkg_path}")
+          assert not pkg_path.is_relative_to(workspace), f"Imported from workspace instead of wheel: {pkg_path}"
+          assert pkg_path.is_relative_to(prefix), f"Expected import under {prefix}, got {pkg_path}"
+
+          if "[daily]" in install_target:
+              import daily
+              import pipecat_facemode.daily_client as dc
+
+              print(f"daily module: {getattr(daily, '__file__', '<unknown>')}")
+              assert dc._pipecat_daily_transport_client() is not None, (
+                  "Expected pipecat DailyTransportClient to be available when [daily] extra is installed"
+              )
+              daily_version = md.version("daily-python")
+          else:
+              try:
+                  found = md.version("daily-python")
+              except md.PackageNotFoundError:
+                  daily_version = "not installed"
+              else:
+                  raise AssertionError(
+                      f"Expected daily-python not to be installed for {install_target}, found {found}"
+                  )
+
+          lines = [
+              f"### pipecat-facemode (Python {sys.version.split()[0]}, target: `{install_target}`)",
+              f"- `pipecat-facemode`: `{md.version('pipecat-facemode')}`",
+              f"- `pipecat-ai`: `{md.version('pipecat-ai')}`",
+              f"- `livekit`: `{md.version('livekit')}`",
+              f"- `daily-python`: `{daily_version}`",
+              f"- `websockets`: `{md.version('websockets')}`",
+              f"- `aiohttp`: `{md.version('aiohttp')}`",
+              f"- `numpy`: `{md.version('numpy')}`",
+          ]
+          print("\n".join(lines))
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write("\n".join(lines) + "\n\n")
+          EOF
+
+      - name: Run unittest suite
+        working-directory: ${{ runner.temp }}
+        run: >-
+          python -m unittest discover
+          -s "$GITHUB_WORKSPACE/pipecat-facemode/test"
+          -t "$GITHUB_WORKSPACE/pipecat-facemode/test"
+          -v
+
+  livekit-js:
+    name: agents-plugin-facemode (node${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: ${{ matrix.experimental }}
+    defaults:
+      run:
+        working-directory: agents-plugin-facemode
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - node-version: '20'
+            experimental: false
+          - node-version: '22'
+            experimental: false
+          - node-version: '24'
+            experimental: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: 'npm'
+          cache-dependency-path: agents-plugin-facemode/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Log versions
+        run: |
+          {
+            echo "### agents-plugin-facemode (Node $(node -v))"
+            echo "- npm: \`$(npm -v)\`"
+            echo "- @livekit/agents: \`$(node -p "require('./node_modules/@livekit/agents/package.json').version")\`"
+            echo "- ws: \`$(node -p "require('./node_modules/ws/package.json').version")\`"
+            echo ""
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build and run tests
+        run: npm test
