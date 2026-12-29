@@ -1,5 +1,8 @@
 # facemode-integrations
 
+[![CI](https://github.com/facemode-by-infinitylevel/facemode-integrations/actions/workflows/ci.yml/badge.svg)](https://github.com/facemode-by-infinitylevel/facemode-integrations/actions/workflows/ci.yml)
+[![Framework Betas](https://github.com/facemode-by-infinitylevel/facemode-integrations/actions/workflows/framework-betas.yml/badge.svg)](https://github.com/facemode-by-infinitylevel/facemode-integrations/actions/workflows/framework-betas.yml)
+
 Official integration plugins for [FaceMode](https://facemode.io) - real-time AI avatar video for voice agents.
 
 ## Packages

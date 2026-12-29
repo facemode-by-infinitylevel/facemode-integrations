@@ -1,0 +1,152 @@
+name: Framework Betas
+
+on:
+  schedule:
+    # Weekly Monday 06:00 UTC (30 min after stable CI)
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: framework-betas-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  python-framework-beta:
+    name: ${{ matrix.package }} vs ${{ matrix.framework }} --pre
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: livekit-plugins-facemode
+            module: livekit_plugins_facemode
+            framework: livekit-agents
+          - package: pipecat-facemode
+            module: pipecat_facemode
+            framework: pipecat-ai
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install pre-release framework and plugin (no-deps)
+        env:
+          MATRIX_FRAMEWORK: ${{ matrix.framework }}
+          MATRIX_PACKAGE: ${{ matrix.package }}
+        run: |
+          python -m pip install --upgrade --pre "$MATRIX_FRAMEWORK"
+          python -m pip install --no-deps "./$MATRIX_PACKAGE"
+
+      - name: Install missing non-framework plugin dependencies
+        env:
+          MATRIX_FRAMEWORK: ${{ matrix.framework }}
+          MATRIX_PACKAGE: ${{ matrix.package }}
+        run: |
+          python - <<'EOF'
+          import importlib.metadata as md
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+          import tomllib
+
+          pkg_dir = pathlib.Path(os.environ["MATRIX_PACKAGE"])
+          framework_norm = re.sub(r"[-_.]+", "-", os.environ["MATRIX_FRAMEWORK"]).lower()
+
+          with (pkg_dir / "pyproject.toml").open("rb") as f:
+              data = tomllib.load(f)
+
+          missing = []
+          for spec in data["project"].get("dependencies", []):
+              raw_name = re.split(r"[\s\[<>=!~;@]", spec, maxsplit=1)[0]
+              norm_name = re.sub(r"[-_.]+", "-", raw_name).lower()
+              if norm_name == framework_norm:
+                  continue
+              try:
+                  md.distribution(raw_name)
+                  print(f"Keeping already-installed dependency: {raw_name}")
+              except md.PackageNotFoundError:
+                  missing.append(spec)
+
+          if missing:
+              print(f"Installing missing deps: {missing}")
+              subprocess.check_call(
+                  [sys.executable, "-m", "pip", "install", "--upgrade-strategy", "only-if-needed", *missing]
+              )
+          else:
+              print("All non-framework dependencies already satisfied.")
+          EOF
+
+      - name: Record installed versions and pip check (informational)
+        working-directory: ${{ runner.temp }}
+        env:
+          MATRIX_FRAMEWORK: ${{ matrix.framework }}
+          MATRIX_PACKAGE: ${{ matrix.package }}
+          MATRIX_MODULE: ${{ matrix.module }}
+        run: |
+          python - <<'EOF'
+          import importlib
+          import importlib.metadata as md
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          fw_name = os.environ["MATRIX_FRAMEWORK"]
+          pkg_name = os.environ["MATRIX_PACKAGE"]
+          module_name = os.environ["MATRIX_MODULE"]
+
+          pkg = importlib.import_module(module_name)
+          pkg_path = pathlib.Path(pkg.__file__).resolve()
+          workspace = pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+          prefix = pathlib.Path(sys.prefix).resolve()
+          assert not pkg_path.is_relative_to(workspace), f"Imported from workspace instead of wheel: {pkg_path}"
+          assert pkg_path.is_relative_to(prefix), f"Expected import under {prefix}, got {pkg_path}"
+
+          fw_ver = md.version(fw_name)
+          plugin_ver = md.version(pkg_name)
+          is_pre = bool(re.search(r"(a|b|rc|dev)\d+", fw_ver))
+
+          check = subprocess.run(
+              [sys.executable, "-m", "pip", "check"],
+              capture_output=True,
+              text=True,
+          )
+          check_output = "\n".join(
+              part for part in (check.stdout.strip(), check.stderr.strip()) if part
+          )
+          lines = [
+              f"### {pkg_name} vs `{fw_name}=={fw_ver}` (pre-release: `{is_pre}`)",
+              f"- Plugin: `{plugin_ver}` (`{pkg_path}`)",
+              f"- `pip check` exit code: `{check.returncode}`",
+          ]
+          if check_output:
+              lines.extend(["", "```text", check_output, "```"])
+          print("\n".join(lines))
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write("\n".join(lines) + "\n\n")
+          EOF
+
+      - name: Run unittest suite against pre-release framework
+        working-directory: ${{ runner.temp }}
+        env:
+          MATRIX_PACKAGE: ${{ matrix.package }}
+        run: >-
+          python -m unittest discover
+          -s "$GITHUB_WORKSPACE/$MATRIX_PACKAGE/test"
+          -t "$GITHUB_WORKSPACE/$MATRIX_PACKAGE/test"
+          -v
